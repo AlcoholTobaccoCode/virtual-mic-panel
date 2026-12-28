@@ -178,10 +178,18 @@ if [[ "$BUILD_WIN" -eq 1 ]]; then
     "$DIR/server.ts" \
     --outfile "$WIN_DIR/VirtualMic.exe" >/dev/null
 
-  fetch_npmmirror_binary "@ffmpeg-installer/win32-x64" "ffmpeg.exe" "$CACHE_ROOT/win-x64/ffmpeg.exe"
-  fetch_npmmirror_binary "@ffprobe-installer/win32-x64" "ffprobe.exe" "$CACHE_ROOT/win-x64/ffprobe.exe"
-  cp "$CACHE_ROOT/win-x64/ffmpeg.exe" "$WIN_DIR/bin/ffmpeg.exe"
-  cp "$CACHE_ROOT/win-x64/ffprobe.exe" "$WIN_DIR/bin/ffprobe.exe"
+  if [[ ! -f "$CACHE_ROOT/win-x64/ffmpeg-b6.exe" ]]; then
+    echo "  -> 从国内镜像拉取内置组件 FFmpeg 6.0 (ffmpeg.exe) ..."
+    curl -fL --retry 3 -o "$CACHE_ROOT/win-x64/ffmpeg-b6.exe" \
+      "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffmpeg-win32-x64"
+  fi
+  if [[ ! -f "$CACHE_ROOT/win-x64/ffprobe-b6.exe" ]]; then
+    echo "  -> 从国内镜像拉取内置组件 FFprobe 6.0 (ffprobe.exe) ..."
+    curl -fL --retry 3 -o "$CACHE_ROOT/win-x64/ffprobe-b6.exe" \
+      "https://registry.npmmirror.com/-/binary/ffmpeg-static/b6.0/ffprobe-win32-x64"
+  fi
+  cp "$CACHE_ROOT/win-x64/ffmpeg-b6.exe" "$WIN_DIR/bin/ffmpeg.exe"
+  cp "$CACHE_ROOT/win-x64/ffprobe-b6.exe" "$WIN_DIR/bin/ffprobe.exe"
   cp "$DIR/audio-out-win.cs" "$WIN_DIR/bin/audio-out-win.cs"
   cp "$DIR/public/index.html.tmpl" "$WIN_DIR/public/index.html.tmpl"
   if [[ -d "$DIR/assets" ]]; then

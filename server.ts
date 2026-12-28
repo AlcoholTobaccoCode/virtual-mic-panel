@@ -8,7 +8,9 @@ const PORT = Number(process.env.PORT || 19876);
 const HOST = (process.env.HOST || "0.0.0.0").trim();
 
 const IS_COMPILED_BINARY =
-  import.meta.dir.startsWith("/$bunfs") || /^[A-Za-z]:[\\/]~BUN/i.test(import.meta.dir);
+  import.meta.dir.includes("$bunfs") ||
+  import.meta.dir.includes("~BUN") ||
+  !/^(bun|bun\.exe|node|node\.exe)$/i.test(path.basename(process.execPath));
 const IS_STANDALONE_CLIENT = IS_COMPILED_BINARY || process.env.VMIC_STANDALONE === "1";
 
 function resolveAppRootDir(): string {
@@ -56,6 +58,10 @@ function resolveAudioOutBinPath(): string {
   if (fs.existsSync(inBin)) return inBin;
   const inRoot = path.join(APP_ROOT_DIR, fileName);
   if (fs.existsSync(inRoot)) return inRoot;
+  if (IS_WIN) {
+    const inTmp = path.join(os.tmpdir(), "virtual-mic-panel", fileName);
+    if (fs.existsSync(inTmp)) return inTmp;
+  }
   if (fs.existsSync(path.join(APP_ROOT_DIR, "bin"))) return inBin;
   return inRoot;
 }
@@ -440,6 +446,8 @@ export function buildAtempoChain(speed: number): string[] {
   return filters;
 }
 
+let lastWinCompileError = "";
+
 async function ensureWindowsAudioOutCompiled(): Promise<void> {
   if (!IS_WIN) return;
   AUDIO_OUT_BIN = resolveAudioOutBinPath();
@@ -451,15 +459,46 @@ async function ensureWindowsAudioOutCompiled(): Promise<void> {
   ];
   const csSrc = csCandidates.find((p) => fs.existsSync(p));
   const csc = findWindowsCscPath();
-  if (!csSrc || !csc) return;
+  if (!csSrc) {
+    lastWinCompileError = `未找到源码 audio-out-win.cs (搜索目录: ${APP_ROOT_DIR})`;
+    return;
+  }
+  if (!csc) {
+    lastWinCompileError = "未检测到系统内置 .NET Framework v4.0 csc.exe";
+    return;
+  }
 
-  fs.mkdirSync(path.dirname(AUDIO_OUT_BIN), { recursive: true });
-  const proc = Bun.spawn([csc, "/nologo", "/optimize+", "/target:exe", `/out:${AUDIO_OUT_BIN}`, csSrc], {
-    stdout: "pipe",
-    stderr: "pipe",
-    windowsHide: true,
-  });
-  await proc.exited;
+  const outTargets = [
+    AUDIO_OUT_BIN,
+    path.join(os.tmpdir(), "virtual-mic-panel", "audio-out.exe"),
+  ];
+
+  for (const targetOut of outTargets) {
+    try {
+      fs.mkdirSync(path.dirname(targetOut), { recursive: true });
+      const proc = Bun.spawn(
+        [csc, "/nologo", "/optimize+", "/target:exe", `/out:${targetOut}`, csSrc],
+        {
+          stdout: "pipe",
+          stderr: "pipe",
+          windowsHide: true,
+        }
+      );
+      const [outTxt, errTxt, code] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+      if (code === 0 && fs.existsSync(targetOut)) {
+        AUDIO_OUT_BIN = targetOut;
+        lastWinCompileError = "";
+        return;
+      }
+      lastWinCompileError = (errTxt || outTxt || `csc exit ${code}`).trim().slice(0, 220);
+    } catch (e) {
+      lastWinCompileError = e instanceof Error ? e.message : String(e);
+    }
+  }
 }
 
 async function refreshDevices(): Promise<{
@@ -478,7 +517,9 @@ async function refreshDevices(): Promise<{
   if (!fs.existsSync(AUDIO_OUT_BIN)) {
     throw new Error(
       IS_WIN
-        ? `未找到 audio-out.exe，请先运行 .\\start.ps1 自动编译 Windows 音频推流器`
+        ? IS_STANDALONE_CLIENT
+          ? `初始化 Windows 音频推流组件失败${lastWinCompileError ? ` (${lastWinCompileError})` : ""}，请将客户端解压到普通本地目录后重试`
+          : `未找到 audio-out.exe，请先运行 .\\start.ps1 自动编译 Windows 音频推流器`
         : `未找到 audio-out 二进制，请先运行 ./start.sh 自动编译 CoreAudio 推流器`
     );
   }
@@ -3216,13 +3257,13 @@ function buildFfmpegArgs(filePath: string, seekSec: number, leadSilence: boolean
     const graph: string[] = [];
     const concatRefs: string[] = [];
     if (leadSilence) {
-      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo:d=${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[pre]`);
+      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[pre]`);
       concatRefs.push("[pre]");
     }
     graph.push(`[0:a]${chainParts.join(",")}[main]`);
     concatRefs.push("[main]");
     if (tailSilence) {
-      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo:d=${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[post]`);
+      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[post]`);
       concatRefs.push("[post]");
     }
     graph.push(`${concatRefs.join("")}concat=n=${concatRefs.length}:v=0:a=1[out]`);
@@ -3289,7 +3330,7 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
     windowsHide: true,
   });
   const ao = Bun.spawn(aoArgs, {
-    stdin: ff.stdout,
+    stdin: "pipe",
     stdout: "pipe",
     stderr: "pipe",
     windowsHide: true,
@@ -3297,6 +3338,30 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
 
   activeFfmpeg = ff;
   activeAudioOut = ao;
+
+  // Explicitly stream PCM chunks from FFmpeg stdout into audio-out stdin (cross-platform Bun Windows & macOS safe)
+  (async () => {
+    const pcmReader = ff.stdout.getReader();
+    try {
+      while (true) {
+        const { done, value } = await pcmReader.read();
+        if (done) break;
+        if (runId !== activeRunId) break;
+        if (value && value.byteLength > 0) {
+          ao.stdin.write(value);
+          await ao.stdin.flush();
+        }
+      }
+    } catch {
+      // Pipe closed on stop/seek
+    } finally {
+      try {
+        ao.stdin.end();
+      } catch {
+        // ignore
+      }
+    }
+  })();
 
   const speedSnapshot = state.speed;
   const devName = devicesCache.find((d) => d.uid === state.deviceUid)?.name ?? state.deviceUid;
@@ -3633,7 +3698,7 @@ async function probeBinaryLine(cmd: string[]): Promise<{ ok: boolean; firstLine:
 
 function findWindowsCscPath(): string | null {
   if (!IS_WIN) return null;
-  const winDir = process.env.WINDIR || "C:\\Windows";
+  const winDir = process.env.SystemRoot || process.env.WINDIR || "C:\\Windows";
   const candidates = [
     path.join(winDir, "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe"),
     path.join(winDir, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe"),
@@ -3722,7 +3787,7 @@ async function runEnvironmentDoctor() {
       : devicesOutcome.ok
       ? "请运行启动脚本自动编译"
       : devicesOutcome.err,
-    fixCmd: aoOk
+    fixCmd: aoOk || IS_STANDALONE_CLIENT
       ? undefined
       : IS_WIN
       ? "powershell -ExecutionPolicy Bypass -File .\\start.ps1"
