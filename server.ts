@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -5,7 +6,14 @@ import path from "node:path";
 const IS_WIN = process.platform === "win32";
 const IS_MAC = process.platform === "darwin";
 const PORT = Number(process.env.PORT || 19876);
-const HOST = (process.env.HOST || "0.0.0.0").trim();
+const RAW_HOST_ENV = (process.env.HOST || "").trim();
+const LAN_MODE_ENABLED =
+  process.argv.includes("--lan") ||
+  process.env.VMIC_LAN === "1" ||
+  (Boolean(RAW_HOST_ENV) && !/^(127\.0\.0\.1|localhost|::1|\[::1\])$/i.test(RAW_HOST_ENV));
+const HOST = RAW_HOST_ENV || (LAN_MODE_ENABLED ? "0.0.0.0" : "127.0.0.1");
+const LAN_ACCESS_TOKEN =
+  (process.env.VMIC_TOKEN || "").trim() || crypto.randomBytes(16).toString("hex");
 
 const IS_COMPILED_BINARY =
   import.meta.dir.includes("$bunfs") ||
@@ -177,6 +185,28 @@ export interface LogEntry {
 type PlaybackStatus = "idle" | "playing" | "paused" | "completed" | "error";
 type PlaybackPhase = "idle" | "lead_silence" | "playing" | "tail_silence" | "draining" | "completed";
 type PlayMode = "oneshot" | "loop";
+export type AcousticPreset = "clean" | "office" | "reverb" | "phone" | "noisy_room";
+
+const VALID_ACOUSTIC_PRESETS = new Set<AcousticPreset>([
+  "clean",
+  "office",
+  "reverb",
+  "phone",
+  "noisy_room",
+]);
+const ACOUSTIC_PRESET_LABELS: Record<AcousticPreset, string> = {
+  clean: "纯净原声",
+  office: "空调底噪",
+  reverb: "空旷混响",
+  phone: "电话窄带",
+  noisy_room: "嘈杂远场",
+};
+
+function normalizeAcousticPreset(val: unknown): AcousticPreset | null {
+  if (typeof val !== "string") return null;
+  const trimmed = val.trim() as AcousticPreset;
+  return VALID_ACOUSTIC_PRESETS.has(trimmed) ? trimmed : null;
+}
 
 interface ProbeCacheEntry {
   mtimeMs: number;
@@ -290,6 +320,7 @@ const state = {
   platform: process.platform,
   hostname: os.hostname(),
   listenHost: HOST,
+  lanEnabled: LAN_MODE_ENABLED,
   port: PORT,
   lanIps: getLanIpv4List(),
   isStandaloneClient: IS_STANDALONE_CLIENT,
@@ -308,6 +339,7 @@ const state = {
   volumePct: 100,
   mode: "oneshot" as PlayMode,
   silencePad: true,
+  acousticPreset: "clean" as AcousticPreset,
   deviceUid: "",
   deviceName: "",
   monitorEnabled: false,
@@ -1383,33 +1415,36 @@ async function fetchOpenAiWithFallback(
   let lastErr: Error | null = null;
   for (let i = 0; i < urls.length; i++) {
     const targetUrl = urls[i];
+    let res: Response;
     try {
-      const res = await fetch(targetUrl, {
+      res = await fetch(targetUrl, {
         ...init,
         headers,
         signal: AbortSignal.timeout(timeoutMs),
       });
-      if (res.status === 404 && i < urls.length - 1) {
+    } catch (netErr) {
+      lastErr = netErr instanceof Error ? netErr : new Error(String(netErr));
+      if (i < urls.length - 1) {
         continue;
       }
-      if (!res.ok) {
-        const errText = await res.text().catch(() => "");
-        let detail = errText.trim();
-        try {
-          const j = JSON.parse(errText);
-          detail = j?.error?.message || j?.message || detail;
-        } catch {
-          // keep raw snippet
-        }
-        throw new Error(`上游接口返回 ${res.status}: ${detail.slice(0, 240) || res.statusText}`);
-      }
-      return res;
-    } catch (err) {
-      lastErr = err instanceof Error ? err : new Error(String(err));
-      if (i === urls.length - 1) {
-        throw lastErr;
-      }
+      throw lastErr;
     }
+
+    if (res.status === 404 && i < urls.length - 1) {
+      continue;
+    }
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      let detail = errText.trim();
+      try {
+        const j = JSON.parse(errText);
+        detail = j?.error?.message || j?.message || detail;
+      } catch {
+        // keep raw snippet
+      }
+      throw new Error(`上游接口返回 ${res.status}: ${detail.slice(0, 240) || res.statusText}`);
+    }
+    return res;
   }
   throw lastErr ?? new Error("请求上游 AI 接口失败");
 }
@@ -1425,6 +1460,22 @@ export interface SpeakerVoiceOverride {
   ratePct?: number;
 }
 
+const SPEAKER_LINE_PATTERN =
+  /^([A-Za-z0-9\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af_\-· ]{1,24}?)(?:[\[【(（]([^\]】)）]{1,48})[\]】)）])?\s*[:：]\s*(.+)$/;
+
+function isValidSpeakerCandidate(rawSpeaker: string, contentAfterColon: string): boolean {
+  const spk = rawSpeaker.trim();
+  if (!spk || spk.length > 24) return false;
+  if (/^https?$/i.test(spk)) return false;
+  // Reject pure digits ("10:30开始评审" -> spk="10", or numbered lists "1: xxx")
+  if (/^\d+$/.test(spk)) return false;
+  // Reject clock-like prefixes such as "上午 10:30 开始"
+  if (/\b\d{1,2}$/.test(spk) && /^\d{2}(?:\b|[^0-9])/.test(contentAfterColon.trim())) {
+    return false;
+  }
+  return true;
+}
+
 function parseMultiSpeakerLines(text: string): SpeakerSegment[] | null {
   const rawLines = text
     .split(/\r?\n/)
@@ -1432,15 +1483,14 @@ function parseMultiSpeakerLines(text: string): SpeakerSegment[] | null {
     .filter(Boolean);
   if (rawLines.length < 2) return null;
 
-  const linePattern =
-    /^([A-Za-z0-9\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af_\-· ]{1,24}?)(?:[\[【(（]([^\]】)）]{1,48})[\]】)）])?\s*[:：]\s*(.+)$/;
   const segments: SpeakerSegment[] = [];
+  const preSpeakerLines: string[] = [];
   const distinctSpeakers = new Set<string>();
   let matchedCount = 0;
 
   for (const line of rawLines) {
-    const m = linePattern.exec(line);
-    if (m && !/^https?$/i.test(m[1].trim())) {
+    const m = SPEAKER_LINE_PATTERN.exec(line);
+    if (m && isValidSpeakerCandidate(m[1], m[3])) {
       matchedCount += 1;
       const speaker = m[1].trim();
       const inlineVoice = m[2]?.trim() || undefined;
@@ -1451,10 +1501,22 @@ function parseMultiSpeakerLines(text: string): SpeakerSegment[] | null {
       }
     } else if (segments.length > 0) {
       segments[segments.length - 1].content += `，${line}`;
+    } else {
+      preSpeakerLines.push(line);
     }
   }
 
-  if (matchedCount >= 2 && (distinctSpeakers.size >= 2 || matchedCount === rawLines.length)) {
+  if (
+    matchedCount >= 2 &&
+    (distinctSpeakers.size >= 2 || (preSpeakerLines.length === 0 && matchedCount === rawLines.length))
+  ) {
+    if (preSpeakerLines.length > 0) {
+      const introSegs: SpeakerSegment[] = preSpeakerLines.map((l) => ({
+        speaker: "",
+        content: l,
+      }));
+      return [...introSegs, ...segments];
+    }
     return segments;
   }
   return null;
@@ -1471,16 +1533,20 @@ function splitSingleSpeakerSegments(text: string): string[] {
       out.push(line);
     } else {
       const sentences = line
-        .split(/(?<=[。！？!?；;])\s*/)
+        .split(/(?<=[。！？!?；;])\s*|(?<=[A-Za-z0-9"'”’)])\.(?=\s+[A-Z0-9"'“‘(]|$)\s*/)
         .map((s) => s.trim())
         .filter(Boolean);
       let buf = "";
       for (const s of sentences) {
-        if (buf && buf.length + s.length > 110) {
+        const needsSpace = Boolean(
+          buf && /[A-Za-z0-9.!?;,"')]$/.test(buf) && /^[A-Za-z0-9"'(]/.test(s)
+        );
+        const joined = buf ? `${buf}${needsSpace ? " " : ""}${s}` : s;
+        if (buf && joined.length > 115) {
           out.push(buf);
           buf = s;
         } else {
-          buf = buf ? `${buf}${s}` : s;
+          buf = joined;
         }
       }
       if (buf) out.push(buf);
@@ -1553,14 +1619,23 @@ function estimateSpokenWeight(text: string): number {
   return Math.max(1, w);
 }
 
-async function runCheckedCommand(cmd: string[], label: string): Promise<void> {
+async function runCheckedCommand(
+  cmd: string[],
+  label: string,
+  extraEnv?: Record<string, string>
+): Promise<void> {
   const normalizedCmd =
     cmd[0] === "ffmpeg"
       ? [FFMPEG_BIN, ...cmd.slice(1)]
       : cmd[0] === "ffprobe"
       ? [FFPROBE_BIN, ...cmd.slice(1)]
       : cmd;
-  const proc = Bun.spawn(normalizedCmd, { stdout: "pipe", stderr: "pipe", windowsHide: true });
+  const proc = Bun.spawn(normalizedCmd, {
+    stdout: "pipe",
+    stderr: "pipe",
+    windowsHide: true,
+    env: extraEnv ? { ...process.env, ...extraEnv } : undefined,
+  });
   const [stderrText, exitCode] = await Promise.all([
     new Response(proc.stderr).text(),
     proc.exited,
@@ -1570,6 +1645,15 @@ async function runCheckedCommand(cmd: string[], label: string): Promise<void> {
   }
 }
 
+async function resolveSafeLocalVoiceName(requestedVoice: string): Promise<string> {
+  const voicesInfo = await listMacOsVoices();
+  const trimmed = (requestedVoice || "").trim();
+  if (trimmed && voicesInfo.voices.some((v) => v.name === trimmed)) {
+    return trimmed;
+  }
+  return voicesInfo.defaultVoice;
+}
+
 async function synthesizeSegmentToWav(
   text: string,
   voiceName: string,
@@ -1577,6 +1661,7 @@ async function synthesizeSegmentToWav(
   tempDir: string,
   ratePct?: number
 ): Promise<string> {
+  const safeVoice = await resolveSafeLocalVoiceName(voiceName);
   const txtPath = path.join(tempDir, `${baseName}.txt`);
   const wavPath = path.join(tempDir, `${baseName}.wav`);
   fs.writeFileSync(txtPath, text, "utf8");
@@ -1590,14 +1675,23 @@ async function synthesizeSegmentToWav(
     const psCmd = [
       "Add-Type -AssemblyName System.Speech",
       "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer",
-      `try { $s.SelectVoice('${voiceName.replace(/'/g, "''")}') } catch {}`,
-      `$s.Rate = ${sapiRate}`,
-      `$txt = [System.IO.File]::ReadAllText('${txtPath.replace(/'/g, "''")}', [System.Text.Encoding]::UTF8)`,
-      `$s.SetOutputToWaveFile('${rawSapiWav.replace(/'/g, "''")}')`,
+      "try { if ($env:VMIC_VOICE) { $s.SelectVoice($env:VMIC_VOICE) } } catch {}",
+      "$s.Rate = [int]$env:VMIC_RATE",
+      "$txt = [System.IO.File]::ReadAllText($env:VMIC_TXT_PATH, [System.Text.Encoding]::UTF8)",
+      "$s.SetOutputToWaveFile($env:VMIC_WAV_PATH)",
       "$s.Speak($txt)",
       "$s.Dispose()",
     ].join("; ");
-    await runCheckedCommand(["powershell", "-NoProfile", "-Command", psCmd], `SAPI(${voiceName})`);
+    await runCheckedCommand(
+      ["powershell", "-NoProfile", "-Command", psCmd],
+      `SAPI(${safeVoice})`,
+      {
+        VMIC_VOICE: safeVoice,
+        VMIC_RATE: String(sapiRate),
+        VMIC_TXT_PATH: txtPath,
+        VMIC_WAV_PATH: rawSapiWav,
+      }
+    );
     await runCheckedCommand(
       [
         "ffmpeg",
@@ -1621,14 +1715,14 @@ async function synthesizeSegmentToWav(
   }
 
   const aiffPath = path.join(tempDir, `${baseName}.aiff`);
-  const sayArgs = ["say", "-v", voiceName];
+  const sayArgs = ["say", "-v", safeVoice];
   if (typeof ratePct === "number" && Number.isFinite(ratePct) && Math.abs(ratePct - 100) >= 2) {
     const clampedPct = Math.max(70, Math.min(145, ratePct));
     const wpm = Math.round(185 * (clampedPct / 100));
     sayArgs.push("-r", String(wpm));
   }
   sayArgs.push("-f", txtPath, "-o", aiffPath);
-  await runCheckedCommand(sayArgs, `say(${voiceName})`);
+  await runCheckedCommand(sayArgs, `say(${safeVoice})`);
   await runCheckedCommand(
     [
       "ffmpeg",
@@ -1718,181 +1812,6 @@ async function concatSegmentWavs(
   return durations;
 }
 
-async function synthesizeMacOsTts(
-  text: string,
-  requestedVoice: string | undefined,
-  multiSpeaker: boolean,
-  speakerVoices: Record<string, SpeakerVoiceOverride> | undefined,
-  tempDir: string
-): Promise<{
-  wavPath: string;
-  segmentsCount: number;
-  voicesUsed: string[];
-  timelineSegments: TtsTimelineSegment[];
-}> {
-  const voicesInfo = await listMacOsVoices();
-  const installedSet = new Set(voicesInfo.voices.map((v) => v.name));
-  const primaryVoice =
-    requestedVoice && installedSet.has(requestedVoice) ? requestedVoice : voicesInfo.defaultVoice;
-
-  const parsedMulti = multiSpeaker ? parseMultiSpeakerLines(text) : null;
-  const outWavPath = path.join(tempDir, "tts.wav");
-
-  if (!parsedMulti || parsedMulti.length === 0) {
-    const singleLines = splitSingleSpeakerSegments(text);
-    const pauseSec = 0.22;
-    const segWavPaths: string[] = new Array(singleLines.length);
-    let cursor = 0;
-    const concurrency = Math.min(4, singleLines.length);
-
-    async function singleWorker() {
-      while (true) {
-        const idx = cursor++;
-        if (idx >= singleLines.length) break;
-        segWavPaths[idx] = await synthesizeSegmentToWav(
-          singleLines[idx],
-          primaryVoice,
-          `single_${idx}`,
-          tempDir
-        );
-      }
-    }
-    await Promise.all(Array.from({ length: concurrency }, () => singleWorker()));
-    const durations = await concatSegmentWavs(segWavPaths, pauseSec, tempDir, outWavPath);
-
-    let tCursor = 0;
-    const timelineSegments: TtsTimelineSegment[] = singleLines.map((lineText, idx) => {
-      const dur = durations[idx] || 0.2;
-      const seg: TtsTimelineSegment = {
-        index: idx,
-        speaker: "",
-        voice: primaryVoice,
-        text: lineText,
-        startSec: Number(tCursor.toFixed(3)),
-        endSec: Number((tCursor + dur).toFixed(3)),
-      };
-      tCursor += dur + (idx < singleLines.length - 1 ? pauseSec : 0);
-      return seg;
-    });
-
-    return {
-      wavPath: outWavPath,
-      segmentsCount: singleLines.length,
-      voicesUsed: [primaryVoice],
-      timelineSegments,
-    };
-  }
-
-  // Group text per speaker for smart language pool matching
-  const speakerCorpus = new Map<string, string>();
-  const speakerInlineVoice = new Map<string, string>();
-  for (const seg of parsedMulti) {
-    speakerCorpus.set(seg.speaker, `${speakerCorpus.get(seg.speaker) ?? ""} ${seg.content}`);
-    if (seg.inlineVoice && installedSet.has(seg.inlineVoice) && !speakerInlineVoice.has(seg.speaker)) {
-      speakerInlineVoice.set(seg.speaker, seg.inlineVoice);
-    }
-  }
-
-  const speakerAssignMap = new Map<string, { voice: string; ratePct?: number }>();
-  const usedVoicesGlobal = new Set<string>();
-  const voiceReuseCount = new Map<string, number>();
-  const zhDefaultPool = [
-    primaryVoice,
-    ...voicesInfo.multiSpeakerPool.filter((v) => v !== primaryVoice),
-  ];
-
-  for (const seg of parsedMulti) {
-    if (speakerAssignMap.has(seg.speaker)) continue;
-    const override = speakerVoices?.[seg.speaker];
-    const explicitVoice =
-      (override?.voice && installedSet.has(override.voice) ? override.voice : undefined) ??
-      speakerInlineVoice.get(seg.speaker);
-
-    let chosenVoice = "";
-    let chosenRate = override?.ratePct;
-
-    if (explicitVoice) {
-      chosenVoice = explicitVoice;
-    } else {
-      const langKey = detectDominantLangKey(speakerCorpus.get(seg.speaker) ?? seg.content);
-      const langPool =
-        langKey === "zh"
-          ? zhDefaultPool
-          : voicesInfo.poolsByLang[langKey]?.length
-          ? voicesInfo.poolsByLang[langKey]
-          : zhDefaultPool;
-
-      const unused = langPool.find((v) => !usedVoicesGlobal.has(v));
-      if (unused) {
-        chosenVoice = unused;
-      } else {
-        chosenVoice = langPool[speakerAssignMap.size % Math.max(1, langPool.length)] ?? primaryVoice;
-        const reuseIdx = (voiceReuseCount.get(chosenVoice) ?? 0) + 1;
-        voiceReuseCount.set(chosenVoice, reuseIdx);
-        if (!chosenRate) {
-          // Subtle prosody variation when >19 speakers wrap around the same voice
-          const offsets = [108, 92, 114, 87];
-          chosenRate = offsets[(reuseIdx - 1) % offsets.length];
-        }
-      }
-    }
-
-    usedVoicesGlobal.add(chosenVoice);
-    speakerAssignMap.set(seg.speaker, { voice: chosenVoice, ratePct: chosenRate });
-  }
-
-  const segWavPaths: string[] = new Array(parsedMulti.length);
-  let cursor = 0;
-  const concurrency = Math.min(4, parsedMulti.length);
-
-  async function multiWorker() {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= parsedMulti.length) break;
-      const seg = parsedMulti[idx];
-      const assigned = speakerAssignMap.get(seg.speaker) ?? { voice: primaryVoice };
-      const segVoice =
-        seg.inlineVoice && installedSet.has(seg.inlineVoice) ? seg.inlineVoice : assigned.voice;
-      segWavPaths[idx] = await synthesizeSegmentToWav(
-        seg.content,
-        segVoice,
-        `seg_${idx}`,
-        tempDir,
-        assigned.ratePct
-      );
-    }
-  }
-
-  const pauseSec = 0.35;
-  await Promise.all(Array.from({ length: concurrency }, () => multiWorker()));
-  const durations = await concatSegmentWavs(segWavPaths, pauseSec, tempDir, outWavPath);
-
-  let tCursor = 0;
-  const timelineSegments: TtsTimelineSegment[] = parsedMulti.map((seg, idx) => {
-    const dur = durations[idx] || 0.2;
-    const assigned = speakerAssignMap.get(seg.speaker) ?? { voice: primaryVoice };
-    const segVoice =
-      seg.inlineVoice && installedSet.has(seg.inlineVoice) ? seg.inlineVoice : assigned.voice;
-    const item: TtsTimelineSegment = {
-      index: idx,
-      speaker: seg.speaker,
-      voice: segVoice,
-      text: seg.content,
-      startSec: Number(tCursor.toFixed(3)),
-      endSec: Number((tCursor + dur).toFixed(3)),
-    };
-    tCursor += dur + (idx < parsedMulti.length - 1 ? pauseSec : 0);
-    return item;
-  });
-
-  return {
-    wavPath: outWavPath,
-    segmentsCount: parsedMulti.length,
-    voicesUsed: Array.from(new Set(Array.from(speakerAssignMap.values()).map((x) => x.voice))),
-    timelineSegments,
-  };
-}
-
 async function synthesizeOpenAiSegmentToWav(
   text: string,
   baseUrl: string,
@@ -1950,131 +1869,6 @@ async function synthesizeOpenAiSegmentToWav(
   return outWavPath;
 }
 
-async function synthesizeOpenAiTts(
-  text: string,
-  openaiCfg: { baseUrl?: string; apiKey?: string; model?: string; voice?: string; voicePool?: string[] },
-  multiSpeaker: boolean,
-  speakerVoices: Record<string, SpeakerVoiceOverride> | undefined,
-  tempDir: string
-): Promise<{
-  wavPath: string;
-  segmentsCount: number;
-  voicesUsed: string[];
-  timelineSegments: TtsTimelineSegment[];
-}> {
-  const baseUrl = (openaiCfg.baseUrl ?? "").trim();
-  const apiKey = (openaiCfg.apiKey ?? "").trim();
-  const model = (openaiCfg.model ?? "").trim() || "tts-1";
-  const primaryVoice = (openaiCfg.voice ?? "").trim() || "alloy";
-  const outWavPath = path.join(tempDir, "tts.wav");
-
-  const parsedMulti = multiSpeaker ? parseMultiSpeakerLines(text) : null;
-  if (!parsedMulti || parsedMulti.length === 0) {
-    const singleWav = await synthesizeOpenAiSegmentToWav(
-      text,
-      baseUrl,
-      apiKey,
-      model,
-      primaryVoice,
-      "openai_single",
-      tempDir
-    );
-    fs.renameSync(singleWav, outWavPath);
-    const totalDur = getWavDurationSec(outWavPath);
-    const lines = splitSingleSpeakerSegments(text);
-    const weights = lines.map(estimateSpokenWeight);
-    const totalW = weights.reduce((a, b) => a + b, 0) || 1;
-    let tCursor = 0;
-    const timelineSegments: TtsTimelineSegment[] = lines.map((lineText, idx) => {
-      const dur = idx === lines.length - 1 ? Math.max(0.1, totalDur - tCursor) : (weights[idx] / totalW) * totalDur;
-      const seg: TtsTimelineSegment = {
-        index: idx,
-        speaker: "",
-        voice: primaryVoice,
-        text: lineText,
-        startSec: Number(tCursor.toFixed(3)),
-        endSec: Number((tCursor + dur).toFixed(3)),
-      };
-      tCursor += dur;
-      return seg;
-    });
-    return {
-      wavPath: outWavPath,
-      segmentsCount: lines.length,
-      voicesUsed: [primaryVoice],
-      timelineSegments,
-    };
-  }
-
-  const customPool = Array.isArray(openaiCfg.voicePool)
-    ? openaiCfg.voicePool.map((v) => v.trim()).filter(Boolean)
-    : [];
-  const pool = Array.from(new Set([primaryVoice, ...customPool, ...OPENAI_MULTI_VOICE_POOL]));
-
-  const speakerVoiceMap = new Map<string, string>();
-  const usedSet = new Set<string>();
-  for (const seg of parsedMulti) {
-    if (speakerVoiceMap.has(seg.speaker)) continue;
-    const explicit = speakerVoices?.[seg.speaker]?.voice?.trim() || seg.inlineVoice?.trim();
-    const chosen =
-      explicit ||
-      pool.find((v) => !usedSet.has(v)) ||
-      pool[speakerVoiceMap.size % Math.max(1, pool.length)] ||
-      primaryVoice;
-    speakerVoiceMap.set(seg.speaker, chosen);
-    usedSet.add(chosen);
-  }
-
-  const segWavPaths: string[] = new Array(parsedMulti.length);
-  let cursor = 0;
-  const concurrency = Math.min(3, parsedMulti.length);
-
-  async function worker() {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= parsedMulti.length) break;
-      const seg = parsedMulti[idx];
-      const vName = seg.inlineVoice?.trim() || speakerVoiceMap.get(seg.speaker) || primaryVoice;
-      segWavPaths[idx] = await synthesizeOpenAiSegmentToWav(
-        seg.content,
-        baseUrl,
-        apiKey,
-        model,
-        vName,
-        `oa_seg_${idx}`,
-        tempDir
-      );
-    }
-  }
-
-  const pauseSec = 0.32;
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  const durations = await concatSegmentWavs(segWavPaths, pauseSec, tempDir, outWavPath);
-
-  let tCursor = 0;
-  const timelineSegments: TtsTimelineSegment[] = parsedMulti.map((seg, idx) => {
-    const dur = durations[idx] || 0.2;
-    const vName = seg.inlineVoice?.trim() || speakerVoiceMap.get(seg.speaker) || primaryVoice;
-    const item: TtsTimelineSegment = {
-      index: idx,
-      speaker: seg.speaker,
-      voice: vName,
-      text: seg.content,
-      startSec: Number(tCursor.toFixed(3)),
-      endSec: Number((tCursor + dur).toFixed(3)),
-    };
-    tCursor += dur + (idx < parsedMulti.length - 1 ? pauseSec : 0);
-    return item;
-  });
-
-  return {
-    wavPath: outWavPath,
-    segmentsCount: parsedMulti.length,
-    voicesUsed: Array.from(new Set(speakerVoiceMap.values())),
-    timelineSegments,
-  };
-}
-
 function buildSafeSaveFilename(saveName: string | undefined, text: string): string {
   const now = new Date();
   const stamp = [
@@ -2099,6 +1893,18 @@ function buildSafeSaveFilename(saveName: string | undefined, text: string): stri
   base = base.replace(/[\\/:*?"<>|]/g, "_").replace(/\.(mp3|wav|m4a)$/i, "");
   if (!base) base = `TTS_${stamp}`;
   return `${base}.mp3`;
+}
+
+function buildUniqueSaveFilePath(dir: string, fileName: string): string {
+  const ext = path.extname(fileName) || ".mp3";
+  const stem = fileName.slice(0, Math.max(0, fileName.length - ext.length)) || "TTS";
+  let candidate = path.join(dir, `${stem}${ext}`);
+  let seq = 2;
+  while (fs.existsSync(candidate) && seq < 1000) {
+    candidate = path.join(dir, `${stem}_${seq}${ext}`);
+    seq += 1;
+  }
+  return candidate;
 }
 
 function withOpLock<T>(fn: () => Promise<T>): Promise<T> {
@@ -2183,6 +1989,8 @@ interface LiveTtsChunkItem {
   isExactDuration: boolean;
   startSec: number;
   endSec: number;
+  actualWallStartSec?: number;
+  actualWallEndSec?: number;
   status: TtsSegmentStatus;
   locked: boolean;
 }
@@ -2293,8 +2101,6 @@ function parseFlexibleLinesForLive(
     if (multi && multi.length > 0) return multi;
 
     if (forceAllowSingleSpeakerLine) {
-      const linePattern =
-        /^([A-Za-z0-9\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af_\-· ]{1,24}?)(?:[\[【(（]([^\]】)）]{1,48})[\]】)）])?\s*[:：]\s*(.+)$/;
       const rawLines = trimmed
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -2302,8 +2108,8 @@ function parseFlexibleLinesForLive(
       const out: Array<{ speaker: string; inlineVoice?: string; content: string }> = [];
       let anyMatched = false;
       for (const line of rawLines) {
-        const m = linePattern.exec(line);
-        if (m && !/^https?$/i.test(m[1].trim())) {
+        const m = SPEAKER_LINE_PATTERN.exec(line);
+        if (m && isValidSpeakerCandidate(m[1], m[3])) {
           anyMatched = true;
           out.push({
             speaker: m[1].trim(),
@@ -2733,7 +2539,7 @@ async function renderSegmentPcmForOutput(
   if (isDefaultRateAndVol && seekLocalSec < 0.015) {
     return extractWavPcmBytes(wavPath);
   }
-  const ffArgs = buildFfmpegArgs(wavPath, seekLocalSec, false, false);
+  const ffArgs = buildFfmpegArgs(wavPath, seekLocalSec, false, false, "clean");
   const proc = Bun.spawn([FFMPEG_BIN, ...ffArgs], {
     stdout: "pipe",
     stderr: "pipe",
@@ -2768,7 +2574,7 @@ async function saveCompletedLiveSessionToLibrary(session: LiveTtsSession): Promi
     .map((s) => (s.speaker ? `${s.speaker}：${s.text}` : s.text))
     .join("\n");
   const fileName = buildSafeSaveFilename(session.saveName, fullText);
-  const destPath = path.join(state.directory, fileName);
+  const destPath = buildUniqueSaveFilePath(state.directory, fileName);
 
   await runCheckedCommand(
     [
@@ -2806,11 +2612,34 @@ async function saveCompletedLiveSessionToLibrary(session: LiveTtsSession): Promi
   return savedItem;
 }
 
+function buildAcousticGraphStage(
+  inputPad: string,
+  outputPad: string,
+  preset: AcousticPreset
+): string {
+  switch (preset) {
+    case "office":
+      return `anoisesrc=r=${SAMPLE_RATE}:c=pink:a=0.022,aformat=sample_fmts=s16:channel_layouts=stereo[vm_bg];${inputPad}[vm_bg]amix=inputs=2:duration=first:dropout_transition=0,volume=1.96,aformat=sample_fmts=s16:channel_layouts=stereo${outputPad}`;
+    case "reverb":
+      return `${inputPad}aecho=0.82:0.78:45|95|155:0.28|0.18|0.10,aformat=sample_fmts=s16:channel_layouts=stereo${outputPad}`;
+    case "phone":
+      return `${inputPad}highpass=f=300,lowpass=f=3400,acrusher=bits=11:mode=log:aa=1,volume=1.15,aformat=sample_fmts=s16:channel_layouts=stereo${outputPad}`;
+    case "noisy_room":
+      return `${inputPad}lowpass=f=6200,aecho=0.82:0.78:55|115:0.26|0.15[vm_wet];anoisesrc=r=${SAMPLE_RATE}:c=pink:a=0.055,aformat=sample_fmts=s16:channel_layouts=stereo[vm_bg];[vm_wet][vm_bg]amix=inputs=2:duration=first:dropout_transition=0,volume=1.96,aformat=sample_fmts=s16:channel_layouts=stereo${outputPad}`;
+    default:
+      return `${inputPad}anull${outputPad}`;
+  }
+}
+
 async function startLiveTtsStream(
   session: LiveTtsSession,
   startIdx: number,
   startLocalOffsetSec = 0
 ): Promise<void> {
+  if (!session || session.disposed || session.segments.length === 0) {
+    throw new HttpError(400, "当前 TTS 会话没有可朗读的台词，请先输入文本");
+  }
+
   await killActiveProcesses();
 
   if (!state.deviceUid) {
@@ -2825,8 +2654,13 @@ async function startLiveTtsStream(
   }
 
   const clampedStartIdx = Math.max(0, Math.min(session.segments.length - 1, startIdx));
+  const isCleanFullStart = clampedStartIdx === 0 && startLocalOffsetSec < 0.02;
   for (let i = 0; i < session.segments.length; i++) {
     const s = session.segments[i];
+    if (isCleanFullStart) {
+      s.actualWallStartSec = undefined;
+      s.actualWallEndSec = undefined;
+    }
     if (i < clampedStartIdx) {
       s.status = "played";
       s.locked = true;
@@ -2856,15 +2690,12 @@ async function startLiveTtsStream(
   };
   state.currentFile = virtualItem;
   recomputeLiveTimeline(session);
-
-  // Kick background prefetcher for upcoming chunks while awaiting ONLY the first target chunk!
   pumpLivePrefetch(session);
-  await ensureLiveChunkReady(session, session.segments[clampedStartIdx]);
-  recomputeLiveTimeline(session);
 
   const runId = ++activeRunId;
   const speedSnapshot = state.speed;
   const volumeSnapshot = state.volumePct;
+  const acousticSnapshot = state.acousticPreset;
   const useSilencePad = state.silencePad;
   const leadSilence = useSilencePad && clampedStartIdx === 0 && startLocalOffsetSec < 0.02;
   const tailSilence = useSilencePad;
@@ -2891,6 +2722,90 @@ async function startLiveTtsStream(
   });
   activeAudioOut = ao;
 
+  let fxFf: Bun.Subprocess<"pipe", "pipe", "pipe"> | null = null;
+  if (acousticSnapshot !== "clean") {
+    const fxGraph = buildAcousticGraphStage("[0:a]", "[out]", acousticSnapshot);
+    fxFf = Bun.spawn(
+      [
+        FFMPEG_BIN,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-f",
+        "s16le",
+        "-ar",
+        String(SAMPLE_RATE),
+        "-ac",
+        String(CHANNELS),
+        "-i",
+        "pipe:0",
+        "-filter_complex",
+        fxGraph,
+        "-map",
+        "[out]",
+        "-f",
+        "s16le",
+        "-acodec",
+        "pcm_s16le",
+        "-ar",
+        String(SAMPLE_RATE),
+        "-ac",
+        String(CHANNELS),
+        "pipe:1",
+      ],
+      {
+        stdin: "pipe",
+        stdout: "pipe",
+        stderr: "pipe",
+        windowsHide: true,
+      }
+    );
+    activeFfmpeg = fxFf;
+  }
+
+  let downstreamClosed = false;
+  ao.exited.then(() => {
+    downstreamClosed = true;
+    if (fxFf && runId === activeRunId) {
+      try {
+        if (IS_WIN) fxFf.kill();
+        else fxFf.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+    wakeLiveWaiters();
+  });
+
+  if (fxFf) {
+    const fxRef = fxFf;
+    fxRef.exited.then(() => {
+      wakeLiveWaiters();
+    });
+    (async () => {
+      const fxReader = fxRef.stdout.getReader();
+      try {
+        while (true) {
+          const { done, value } = await fxReader.read();
+          if (done) break;
+          if (runId !== activeRunId || downstreamClosed) break;
+          if (value && value.byteLength > 0) {
+            ao.stdin.write(value);
+            await ao.stdin.flush();
+          }
+        }
+      } catch {
+        // closed on stop/crash
+      } finally {
+        try {
+          ao.stdin.end();
+        } catch {
+          // ignore
+        }
+      }
+    })();
+  }
+
   const devName = devicesCache.find((d) => d.uid === state.deviceUid)?.name ?? state.deviceUid;
   state.deviceName = devName;
   state.status = "playing";
@@ -2904,9 +2819,11 @@ async function startLiveTtsStream(
   state.stats.enqueuedFrames = 0;
   state.stats.streamedWallSec = 0;
 
+  const fxNote =
+    acousticSnapshot !== "clean" ? `, 环境:${ACOUSTIC_PRESET_LABELS[acousticSnapshot]}` : "";
   addLog(
     "info",
-    `开始分片实时推流 (${session.engine === "openai" ? "AI TTS" : "macOS"} · 第 ${clampedStartIdx + 1}/${session.segments.length} 句起播 → ${devName}, ${speedSnapshot}x)`
+    `开始分片实时推流 (${session.engine === "openai" ? "AI TTS" : "本机语音"} · 第 ${clampedStartIdx + 1}/${session.segments.length} 句起播 → ${devName}, ${speedSnapshot}x${fxNote})`
   );
   broadcastState();
 
@@ -2923,6 +2840,7 @@ async function startLiveTtsStream(
   let completedFrames = 0;
   let writtenFrames = 0;
   let allMainWritten = false;
+  let highestWrittenCount = clampedStartIdx;
 
   // Progress reader task
   (async () => {
@@ -3003,17 +2921,26 @@ async function startLiveTtsStream(
 
   // Paced chunk writer task
   (async () => {
-    const stdinSink = ao.stdin;
+    const stdinSink = fxFf ? fxFf.stdin : ao.stdin;
     const writePcmBytesPaced = async (pcm: Uint8Array, maxAheadFrames = 34000) => {
       const stepBytes = 16384; // 4096 stereo s16le frames (~85ms)
       let offset = 0;
       while (offset < pcm.byteLength) {
         if (runId !== activeRunId || session.disposed) return false;
+        if (downstreamClosed) {
+          throw new Error("音频推流器进程已意外断开");
+        }
         while (writtenFrames - completedFrames > maxAheadFrames) {
           if (runId !== activeRunId || session.disposed) return false;
+          if (downstreamClosed) {
+            throw new Error("音频推流器进程已意外断开");
+          }
           await waitForLiveSignal(30);
         }
         if (runId !== activeRunId || session.disposed) return false;
+        if (downstreamClosed) {
+          throw new Error("音频推流器进程已意外断开");
+        }
         const end = Math.min(pcm.byteLength, offset + stepBytes);
         const slice = pcm.subarray(offset, end);
         stdinSink.write(slice);
@@ -3025,133 +2952,176 @@ async function startLiveTtsStream(
     };
 
     try {
-      if (leadFrames > 0) {
-        const zeroLead = new Uint8Array(leadFrames * 4);
-        const ok = await writePcmBytesPaced(zeroLead, 52000);
-        if (!ok) return;
-      }
-
       let idx = clampedStartIdx;
       let consecutiveChunkFailures = 0;
-      const comfortSilenceSlice = new Uint8Array(2880 * 4); // 60ms comfort silence if cloud API is slow
+      let succeededChunks = 0;
+      let leadWritten = false;
+      const comfortSilenceSlice = new Uint8Array(2880 * 4); // 60ms comfort silence
 
-      while (idx < session.segments.length) {
-        if (runId !== activeRunId || session.disposed) return;
-
-        // Wait until less than ~0.46s (22,000 frames) buffered ahead before locking segment idx!
-        if (idx > clampedStartIdx) {
-          while (writtenFrames - completedFrames > 22000) {
-            if (runId !== activeRunId || session.disposed) return;
-            await waitForLiveSignal(25);
-          }
-        }
-        if (runId !== activeRunId || session.disposed) return;
-        if (idx >= session.segments.length) break;
-
-        const seg = session.segments[idx];
-        seg.locked = true;
-        session.committedIndex = Math.max(session.committedIndex, idx);
-        recomputeLiveTimeline(session);
-        broadcastState();
-
-        pumpLivePrefetch(session);
-
-        // Await chunk synthesis while feeding tiny comfort silence if CoreAudio buffer drops low on slow cloud TTS
-        let ready: { wavPath: string; durationSec: number } | null = null;
-        let chunkDone = false;
-        let chunkErr: unknown = null;
-
-        ensureLiveChunkReady(session, seg)
-          .then((r) => {
-            ready = r;
-            chunkDone = true;
-            wakeLiveWaiters();
-          })
-          .catch((e) => {
-            chunkErr = e;
-            chunkDone = true;
-            wakeLiveWaiters();
-          });
-
-        while (!chunkDone) {
+      mainWriterLoop: while (true) {
+        while (idx < session.segments.length) {
+          allMainWritten = false;
           if (runId !== activeRunId || session.disposed) return;
-          if (writtenFrames > 0 && writtenFrames - completedFrames < 11000) {
-            stdinSink.write(comfortSilenceSlice);
-            await stdinSink.flush();
-            writtenFrames += 2880;
+          if (downstreamClosed) {
+            throw new Error("音频推流器进程已意外断开");
           }
-          await waitForLiveSignal(40);
-        }
 
-        if (runId !== activeRunId || session.disposed) return;
-
-        if (!ready || chunkErr) {
-          consecutiveChunkFailures += 1;
-          seg.status = "error";
-          const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
-          if (consecutiveChunkFailures >= 3) {
-            throw new Error(`连续 3 句语音合成失败，已中止推流: ${errMsg}`);
+          // Wait until less than ~0.46s (22,000 frames) buffered ahead before locking segment idx!
+          if (idx > clampedStartIdx) {
+            while (writtenFrames - completedFrames > 22000) {
+              if (runId !== activeRunId || session.disposed) return;
+              if (downstreamClosed) {
+                throw new Error("音频推流器进程已意外断开");
+              }
+              await waitForLiveSignal(25);
+            }
           }
-          addLog("warn", `第 ${idx + 1} 句合成失败已自动跳过: ${errMsg}`);
-          const skipFrames = Math.round(0.25 * SAMPLE_RATE);
-          const skipStart = writtenFrames;
-          frameSpans.push({
-            segIdx: idx,
-            startFrame: skipStart,
-            endFrame: skipStart + skipFrames,
-            localStartSec: 0,
-            localSpanSec: 0.25,
-          });
-          const skipOk = await writePcmBytesPaced(new Uint8Array(skipFrames * 4), 34000);
-          if (!skipOk) return;
+          if (runId !== activeRunId || session.disposed) return;
+          if (idx >= session.segments.length) break;
+
+          const seg = session.segments[idx];
+          seg.locked = true;
+          session.committedIndex = Math.max(session.committedIndex, idx);
           recomputeLiveTimeline(session);
           broadcastState();
-          idx += 1;
-          continue;
-        }
 
-        consecutiveChunkFailures = 0;
-        const seekLocal = idx === clampedStartIdx ? startLocalOffsetSec : 0;
-        const pcm = await renderSegmentPcmForOutput(
-          ready.wavPath,
-          seekLocal,
-          speedSnapshot,
-          volumeSnapshot
-        );
-        if (runId !== activeRunId || session.disposed) return;
+          pumpLivePrefetch(session);
 
-        const pcmFrames = Math.floor(pcm.byteLength / 4);
-        const segStartFrame = writtenFrames;
-        frameSpans.push({
-          segIdx: idx,
-          startFrame: segStartFrame,
-          endFrame: segStartFrame + Math.max(1, pcmFrames),
-          localStartSec: seekLocal,
-          localSpanSec: Math.max(0.05, seg.durationSec - seekLocal),
-        });
+          let ready: { wavPath: string; durationSec: number } | null = null;
+          let chunkDone = false;
+          let chunkErr: unknown = null;
 
-        const ok = await writePcmBytesPaced(pcm, 34000);
-        if (!ok) return;
+          ensureLiveChunkReady(session, seg)
+            .then((r) => {
+              ready = r;
+              chunkDone = true;
+              wakeLiveWaiters();
+            })
+            .catch((e) => {
+              chunkErr = e;
+              chunkDone = true;
+              wakeLiveWaiters();
+            });
 
-        if (idx + 1 < session.segments.length && session.pauseBetweenSec > 0.01) {
-          const pauseFrames = Math.max(
-            1,
-            Math.round((session.pauseBetweenSec / Math.max(0.25, speedSnapshot)) * SAMPLE_RATE)
+          while (!chunkDone) {
+            if (runId !== activeRunId || session.disposed) return;
+            if (downstreamClosed) {
+              throw new Error("音频推流器进程已意外断开");
+            }
+            if (writtenFrames > 0 && writtenFrames - completedFrames < 11000) {
+              stdinSink.write(comfortSilenceSlice);
+              await stdinSink.flush();
+              writtenFrames += 2880;
+            }
+            await waitForLiveSignal(40);
+          }
+
+          if (runId !== activeRunId || session.disposed) return;
+
+          if (!leadWritten && leadFrames > 0 && ready && !chunkErr) {
+            leadWritten = true;
+            const zeroLead = new Uint8Array(leadFrames * 4);
+            const leadOk = await writePcmBytesPaced(zeroLead, 52000);
+            if (!leadOk) return;
+          }
+
+          if (!ready || chunkErr) {
+            consecutiveChunkFailures += 1;
+            seg.status = "error";
+            const errMsg = chunkErr instanceof Error ? chunkErr.message : String(chunkErr);
+            const isFatalAuthOrCfg = /上游接口返回\s*(401|403|404)\b/.test(errMsg);
+            if (
+              isFatalAuthOrCfg ||
+              consecutiveChunkFailures >= 3 ||
+              (succeededChunks === 0 && idx >= session.segments.length - 1)
+            ) {
+              throw new Error(errMsg);
+            }
+            addLog("warn", `第 ${idx + 1} 句合成失败已自动跳过: ${errMsg}`);
+            const skipFrames = Math.round(0.25 * SAMPLE_RATE);
+            const skipStart = writtenFrames;
+            frameSpans.push({
+              segIdx: idx,
+              startFrame: skipStart,
+              endFrame: skipStart + skipFrames,
+              localStartSec: 0,
+              localSpanSec: 0.25,
+            });
+            const skipOk = await writePcmBytesPaced(new Uint8Array(skipFrames * 4), 34000);
+            if (!skipOk) return;
+            recomputeLiveTimeline(session);
+            broadcastState();
+            idx += 1;
+            highestWrittenCount = idx;
+            continue;
+          }
+
+          consecutiveChunkFailures = 0;
+          succeededChunks += 1;
+          const seekLocal = idx === clampedStartIdx ? startLocalOffsetSec : 0;
+          const pcm = await renderSegmentPcmForOutput(
+            ready.wavPath,
+            seekLocal,
+            speedSnapshot,
+            volumeSnapshot
           );
-          const zeroPause = new Uint8Array(pauseFrames * 4);
-          const pauseOk = await writePcmBytesPaced(zeroPause, 34000);
-          if (!pauseOk) return;
+          if (runId !== activeRunId || session.disposed) return;
+
+          const pcmFrames = Math.floor(pcm.byteLength / 4);
+          const segStartFrame = writtenFrames;
+          const segEndFrame = segStartFrame + Math.max(1, pcmFrames);
+          if (isCleanFullStart && seekLocal < 0.02) {
+            seg.actualWallStartSec = Number((segStartFrame / SAMPLE_RATE).toFixed(3));
+            seg.actualWallEndSec = Number((segEndFrame / SAMPLE_RATE).toFixed(3));
+          }
+          frameSpans.push({
+            segIdx: idx,
+            startFrame: segStartFrame,
+            endFrame: segEndFrame,
+            localStartSec: seekLocal,
+            localSpanSec: Math.max(0.05, seg.durationSec - seekLocal),
+          });
+
+          const ok = await writePcmBytesPaced(pcm, 34000);
+          if (!ok) return;
+
+          idx += 1;
+          highestWrittenCount = idx;
+
+          if (idx < session.segments.length && session.pauseBetweenSec > 0.01) {
+            const pauseFrames = Math.max(
+              1,
+              Math.round((session.pauseBetweenSec / Math.max(0.25, speedSnapshot)) * SAMPLE_RATE)
+            );
+            const zeroPause = new Uint8Array(pauseFrames * 4);
+            const pauseOk = await writePcmBytesPaced(zeroPause, 34000);
+            if (!pauseOk) return;
+          }
         }
 
-        idx += 1;
-      }
+        allMainWritten = true;
+        if (tailSilence && runId === activeRunId && !session.disposed) {
+          const totalTailFrames = Math.round(LEAD_TAIL_SILENCE_SEC * SAMPLE_RATE);
+          let remainingTail = totalTailFrames;
+          const sliceFrames = 2880; // 60ms slice so live-appended lines interrupt tail silence immediately!
+          while (remainingTail > 0) {
+            if (runId !== activeRunId || session.disposed) return;
+            if (idx < session.segments.length) {
+              allMainWritten = false;
+              continue mainWriterLoop;
+            }
+            const stepF = Math.min(sliceFrames, remainingTail);
+            const tailOk = await writePcmBytesPaced(new Uint8Array(stepF * 4), 52000);
+            if (!tailOk) return;
+            remainingTail -= stepF;
+          }
+        }
 
-      allMainWritten = true;
-      if (tailSilence && runId === activeRunId && !session.disposed) {
-        const tailFrames = Math.round(LEAD_TAIL_SILENCE_SEC * SAMPLE_RATE);
-        const zeroTail = new Uint8Array(tailFrames * 4);
-        const tailOk = await writePcmBytesPaced(zeroTail, 52000);
-        if (!tailOk) return;
+        if (idx < session.segments.length) {
+          allMainWritten = false;
+          continue mainWriterLoop;
+        }
+        break;
       }
 
       if (runId === activeRunId && !session.disposed) {
@@ -3159,29 +3129,55 @@ async function startLiveTtsStream(
       }
     } catch (err) {
       if (runId !== activeRunId || session.disposed) return;
+      activeFfmpeg = null;
+      activeAudioOut = null;
+      try {
+        if (fxFf) {
+          if (IS_WIN) fxFf.kill();
+          else fxFf.kill("SIGKILL");
+        }
+      } catch {}
+      try {
+        if (IS_WIN) ao.kill();
+        else ao.kill("SIGKILL");
+      } catch {}
       state.status = "error";
       state.phase = "idle";
       state.error = `分片推流异常: ${err instanceof Error ? err.message : String(err)}`;
       addLog("error", state.error);
+      recomputeLiveTimeline(session);
       broadcastState();
       return;
     }
 
-    const [aoCode, aoErr] = await Promise.all([
+    const [aoCode, aoErr, fxCode, fxErr] = await Promise.all([
       ao.exited,
       new Response(ao.stderr).text(),
+      fxFf ? fxFf.exited : Promise.resolve(0),
+      fxFf ? new Response(fxFf.stderr).text() : Promise.resolve(""),
     ]);
 
     if (runId !== activeRunId || session.disposed) return;
+    activeFfmpeg = null;
     activeAudioOut = null;
 
-    if (aoCode !== 0) {
-      const msg = (aoErr || `audio-out 异常退出 (${aoCode})`).trim();
+    if (aoCode !== 0 || fxCode !== 0) {
+      const msg = (aoErr || fxErr || `推流异常退出 (audio-out=${aoCode}, fx=${fxCode})`).trim();
       state.status = "error";
       state.phase = "idle";
       state.error = msg;
       addLog("error", msg);
       broadcastState();
+      return;
+    }
+
+    if (highestWrittenCount < session.segments.length) {
+      await withOpLock(async () => {
+        if (runId !== activeRunId || session.disposed) return;
+        if (highestWrittenCount < session.segments.length) {
+          await startLiveTtsStream(session, highestWrittenCount, 0);
+        }
+      });
       return;
     }
 
@@ -3194,10 +3190,10 @@ async function startLiveTtsStream(
       return;
     }
 
-    for (const s of session.segments) {
-      s.status = "played";
+    for (let k = 0; k < highestWrittenCount && k < session.segments.length; k++) {
+      session.segments[k].status = "played";
     }
-    session.activeIndex = Math.max(0, session.segments.length - 1);
+    session.activeIndex = Math.max(0, highestWrittenCount - 1);
     session.activeSegProgress = 1;
     session.pausedSegIdx = 0;
     session.pausedSegOffsetSec = 0;
@@ -3235,7 +3231,13 @@ async function startLiveTtsStream(
   })();
 }
 
-function buildFfmpegArgs(filePath: string, seekSec: number, leadSilence: boolean, tailSilence: boolean): string[] {
+function buildFfmpegArgs(
+  filePath: string,
+  seekSec: number,
+  leadSilence: boolean,
+  tailSilence: boolean,
+  acousticPreset: AcousticPreset = state.acousticPreset
+): string[] {
   const args: string[] = ["-hide_banner", "-loglevel", "error"];
   if (seekSec > 0.01) {
     args.push("-ss", seekSec.toFixed(3));
@@ -3251,22 +3253,32 @@ function buildFfmpegArgs(filePath: string, seekSec: number, leadSilence: boolean
     `volume=${volume.toFixed(3)}`,
   ];
 
-  if (!leadSilence && !tailSilence) {
+  if (!leadSilence && !tailSilence && acousticPreset === "clean") {
     args.push("-af", chainParts.join(","));
   } else {
     const graph: string[] = [];
-    const concatRefs: string[] = [];
-    if (leadSilence) {
-      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[pre]`);
-      concatRefs.push("[pre]");
+    let corePad = "[core]";
+    if (!leadSilence && !tailSilence) {
+      graph.push(`[0:a]${chainParts.join(",")}[core]`);
+    } else {
+      const concatRefs: string[] = [];
+      if (leadSilence) {
+        graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[pre]`);
+        concatRefs.push("[pre]");
+      }
+      graph.push(`[0:a]${chainParts.join(",")}[main]`);
+      concatRefs.push("[main]");
+      if (tailSilence) {
+        graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[post]`);
+        concatRefs.push("[post]");
+      }
+      const targetPad = acousticPreset === "clean" ? "[out]" : "[core]";
+      graph.push(`${concatRefs.join("")}concat=n=${concatRefs.length}:v=0:a=1${targetPad}`);
+      corePad = targetPad;
     }
-    graph.push(`[0:a]${chainParts.join(",")}[main]`);
-    concatRefs.push("[main]");
-    if (tailSilence) {
-      graph.push(`anullsrc=r=${SAMPLE_RATE}:cl=stereo,atrim=0:${LEAD_TAIL_SILENCE_SEC.toFixed(1)}[post]`);
-      concatRefs.push("[post]");
+    if (acousticPreset !== "clean") {
+      graph.push(buildAcousticGraphStage(corePad, "[out]", acousticPreset));
     }
-    graph.push(`${concatRefs.join("")}concat=n=${concatRefs.length}:v=0:a=1[out]`);
     args.push("-filter_complex", graph.join(";"), "-map", "[out]");
   }
 
@@ -3274,7 +3286,13 @@ function buildFfmpegArgs(filePath: string, seekSec: number, leadSilence: boolean
   return args;
 }
 
-async function startPipeline(file: AudioFileItem, seekSec: number) {
+interface PipelineOptions {
+  forceOneshot?: boolean;
+  forceNoSilencePad?: boolean;
+  forceAcousticClean?: boolean;
+}
+
+async function startPipeline(file: AudioFileItem, seekSec: number, opts?: PipelineOptions) {
   await killActiveProcesses();
   disposeLiveTtsSession();
 
@@ -3293,7 +3311,10 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
   const clampedSeek = Math.max(0, Math.min(Math.max(0, file.duration - 0.05), seekSec));
   const isMultiQueue = state.queue.length > 1;
   const hasQueue = state.queue.length > 0 && state.queueIndex >= 0;
-  const useSilencePad = (state.mode === "oneshot" || isMultiQueue) && state.silencePad;
+  const effectiveMode: PlayMode = opts?.forceOneshot ? "oneshot" : state.mode;
+  const effectiveSilencePad = opts?.forceNoSilencePad ? false : state.silencePad;
+  const effectiveAcoustic: AcousticPreset = opts?.forceAcousticClean ? "clean" : state.acousticPreset;
+  const useSilencePad = (effectiveMode === "oneshot" || isMultiQueue) && effectiveSilencePad;
   const leadSilence = useSilencePad && clampedSeek < 0.05;
   const tailSilence = useSilencePad;
   const leadSec = leadSilence ? LEAD_TAIL_SILENCE_SEC : 0;
@@ -3309,7 +3330,7 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
   state.stats.enqueuedFrames = 0;
   state.stats.streamedWallSec = 0;
 
-  const ffArgs = buildFfmpegArgs(file.path, clampedSeek, leadSilence, tailSilence);
+  const ffArgs = buildFfmpegArgs(file.path, clampedSeek, leadSilence, tailSilence, effectiveAcoustic);
   const aoArgs = [
     AUDIO_OUT_BIN,
     "play",
@@ -3339,21 +3360,49 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
   activeFfmpeg = ff;
   activeAudioOut = ao;
 
+  let pcmPumpFinishedCleanly = false;
+  let aoExitedEarly = false;
+
+  ao.exited.then(() => {
+    if (!pcmPumpFinishedCleanly) {
+      aoExitedEarly = true;
+    }
+    if (runId === activeRunId && activeFfmpeg === ff) {
+      try {
+        if (IS_WIN) ff.kill();
+        else ff.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }
+  });
+
   // Explicitly stream PCM chunks from FFmpeg stdout into audio-out stdin (cross-platform Bun Windows & macOS safe)
   (async () => {
     const pcmReader = ff.stdout.getReader();
     try {
       while (true) {
         const { done, value } = await pcmReader.read();
-        if (done) break;
-        if (runId !== activeRunId) break;
+        if (done) {
+          pcmPumpFinishedCleanly = true;
+          break;
+        }
+        if (runId !== activeRunId || aoExitedEarly) break;
         if (value && value.byteLength > 0) {
           ao.stdin.write(value);
           await ao.stdin.flush();
         }
       }
     } catch {
-      // Pipe closed on stop/seek
+      aoExitedEarly = true;
+      if (runId === activeRunId) {
+        try {
+          if (IS_WIN) ff.kill();
+          else ff.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
     } finally {
       try {
         ao.stdin.end();
@@ -3369,16 +3418,18 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
 
   const queuePrefix = hasQueue ? `[队列 ${state.queueIndex + 1}/${state.queue.length}] ` : "";
   const modeLabel = isMultiQueue
-    ? state.mode === "loop"
+    ? effectiveMode === "loop"
       ? "列表循环"
       : "顺序播完"
-    : state.mode === "loop"
+    : effectiveMode === "loop"
     ? "循环"
     : "单次完整";
+  const fxNote =
+    effectiveAcoustic !== "clean" ? `, 环境:${ACOUSTIC_PRESET_LABELS[effectiveAcoustic]}` : "";
 
   addLog(
     "info",
-    `${queuePrefix}开始推流「${file.name}」→ ${devName} (${speedSnapshot}x, ${modeLabel}, 起点 ${clampedSeek.toFixed(1)}s${leadSilence ? ", 含首尾1s静音保护" : ""})`
+    `${queuePrefix}开始推流「${file.name}」→ ${devName} (${speedSnapshot}x, ${modeLabel}, 起点 ${clampedSeek.toFixed(1)}s${leadSilence ? ", 含首尾1s静音保护" : ""}${fxNote})`
   );
   broadcastState();
 
@@ -3441,12 +3492,12 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
     activeFfmpeg = null;
     activeAudioOut = null;
 
-    if (ffCode !== 0 || aoCode !== 0) {
+    if (ffCode !== 0 || aoCode !== 0 || !pcmPumpFinishedCleanly) {
       const errPrefix =
         state.queue.length > 0 && state.queueIndex >= 0
           ? `[队列 ${state.queueIndex + 1}/${state.queue.length}] `
           : "";
-      const msg = `${errPrefix}${(aoErr || ffErr || `推流异常退出 (ffmpeg=${ffCode}, audio-out=${aoCode})`).trim()}`;
+      const msg = `${errPrefix}${(aoErr || ffErr || `推流器进程异常中断 (ffmpeg=${ffCode}, audio-out=${aoCode})`).trim()}`;
       state.status = "error";
       state.phase = "idle";
       state.error = msg;
@@ -3516,11 +3567,12 @@ async function startPipeline(file: AudioFileItem, seekSec: number) {
       return;
     }
 
-    if (state.mode === "loop") {
+    const shouldLoopSingle = opts?.forceOneshot ? false : state.mode === "loop";
+    if (shouldLoopSingle) {
       addLog("info", `循环续播「${file.name}」`);
       await withOpLock(async () => {
         if (runId !== activeRunId) return;
-        await startPipeline(file, 0);
+        await startPipeline(file, 0, opts);
       });
       return;
     }
@@ -3743,12 +3795,15 @@ async function runEnvironmentDoctor() {
   const checks: DoctorCheckItem[] = [];
 
   // 1. Bun & Host Runtime
+  const netBindingLabel = LAN_MODE_ENABLED
+    ? `局域网授权开启 (${HOST}:${PORT} · Token 鉴权保护)`
+    : `仅本机安全监听 (${HOST}:${PORT})`;
   checks.push({
     id: "runtime",
-    title: IS_STANDALONE_CLIENT ? "独立桌面客户端运行时 & 网络绑定" : "Bun 服务运行时 & 网络绑定",
+    title: IS_STANDALONE_CLIENT ? "独立桌面客户端运行时 & 网络安全绑定" : "Bun 服务运行时 & 网络安全绑定",
     status: "ok",
     summary: `${IS_STANDALONE_CLIENT ? "内置独立引擎" : `Bun v${Bun.version}`} · ${osLabel}`,
-    detail: `宿主机 ${os.hostname()} · 监听 ${HOST}:${PORT}${lanIps.length > 0 ? ` · 局域网 IP: ${lanIps.join(", ")}` : ""}`,
+    detail: `宿主机 ${os.hostname()} · ${netBindingLabel}${lanIps.length > 0 ? ` · 本机网卡 IP: ${lanIps.join(", ")}` : ""}`,
   });
 
   // 2. FFmpeg & FFprobe
@@ -3893,9 +3948,12 @@ async function runEnvironmentDoctor() {
       arch: process.arch,
       hostname: os.hostname(),
       listenHost: HOST,
+      lanEnabled: LAN_MODE_ENABLED,
       port: PORT,
       lanIps,
-      lanUrls: lanIps.map((ip) => `http://${ip}:${PORT}`),
+      lanUrls: LAN_MODE_ENABLED
+        ? lanIps.map((ip) => `http://${ip}:${PORT}/?token=${encodeURIComponent(LAN_ACCESS_TOKEN)}`)
+        : [],
       isStandaloneClient: IS_STANDALONE_CLIENT,
       hasBundledDriver: Boolean(bundledDriver),
       bundledDriverName: bundledDriver ? path.basename(bundledDriver) : null,
@@ -3939,18 +3997,20 @@ function openDesktopClientWindow(targetUrl: string) {
 async function pickDirectoryDialogNative(startDir?: string): Promise<string | null> {
   const initial = startDir && fs.existsSync(startDir) ? path.resolve(startDir) : state.directory;
   if (IS_MAC) {
-    const escaped = initial.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
     const script = [
-      `set defaultLoc to POSIX file "${escaped}"`,
-      `try`,
-      `  set chosenFolder to choose folder with prompt "请选择录音素材文件夹" default location defaultLoc`,
-      `on error number errNum`,
-      `  if errNum is -128 then return ""`,
-      `  set chosenFolder to choose folder with prompt "请选择录音素材文件夹"`,
-      `end try`,
-      `return POSIX path of chosenFolder`,
+      "on run argv",
+      "  set initPath to item 1 of argv",
+      "  try",
+      "    set defaultLoc to POSIX file initPath",
+      '    set chosenFolder to choose folder with prompt "请选择录音素材文件夹" default location defaultLoc',
+      "  on error number errNum",
+      '    if errNum is -128 then return ""',
+      '    set chosenFolder to choose folder with prompt "请选择录音素材文件夹"',
+      "  end try",
+      "  return POSIX path of chosenFolder",
+      "end run",
     ].join("\n");
-    const proc = Bun.spawn(["osascript", "-e", script], {
+    const proc = Bun.spawn(["osascript", "-e", script, "--", initial], {
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -3965,7 +4025,6 @@ async function pickDirectoryDialogNative(startDir?: string): Promise<string | nu
   }
 
   if (IS_WIN) {
-    const escaped = initial.replace(/'/g, "''");
     const ps = [
       "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
       "Add-Type -AssemblyName System.Windows.Forms",
@@ -3975,7 +4034,7 @@ async function pickDirectoryDialogNative(startDir?: string): Promise<string | nu
       "$dlg = New-Object System.Windows.Forms.FolderBrowserDialog",
       "$dlg.Description = '请选择录音素材文件夹'",
       "$dlg.ShowNewFolderButton = $false",
-      `if (Test-Path '${escaped}') { $dlg.SelectedPath = '${escaped}' }`,
+      "if ($env:VMIC_START_DIR -and (Test-Path -LiteralPath $env:VMIC_START_DIR)) { $dlg.SelectedPath = $env:VMIC_START_DIR }",
       "$res = $dlg.ShowDialog($top)",
       "$top.Dispose()",
       "if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }",
@@ -3984,6 +4043,7 @@ async function pickDirectoryDialogNative(startDir?: string): Promise<string | nu
       stdout: "pipe",
       stderr: "pipe",
       windowsHide: true,
+      env: { ...process.env, VMIC_START_DIR: initial },
     });
     const [out, , code] = await Promise.all([
       new Response(proc.stdout).text(),
@@ -3996,6 +4056,170 @@ async function pickDirectoryDialogNative(startDir?: string): Promise<string | nu
   }
 
   throw new HttpError(400, "当前操作系统不支持原生目录弹窗，请在输入框粘贴路径后点击切换");
+}
+
+function parseCookies(cookieHeader: string | null): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) {
+      try {
+        out[k] = decodeURIComponent(v);
+      } catch {
+        out[k] = v;
+      }
+    }
+  }
+  return out;
+}
+
+function timingSafeTokenMatch(candidate: string | null | undefined, expected: string): boolean {
+  const a = Buffer.from(String(candidate || ""), "utf8");
+  const b = Buffer.from(expected, "utf8");
+  if (a.byteLength !== b.byteLength || b.byteLength === 0) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function isLoopbackAddress(addr: string | null | undefined): boolean {
+  if (!addr) return false;
+  const clean = addr.trim().toLowerCase();
+  return (
+    clean === "127.0.0.1" ||
+    clean === "::1" ||
+    clean === "::ffff:127.0.0.1" ||
+    clean === "localhost"
+  );
+}
+
+function validateRequestSecurity(
+  req: Request,
+  url: URL,
+  isFromLoopback: boolean
+): { setAuthCookie: boolean } {
+  const rawHostHeader = (req.headers.get("host") || "").trim();
+  if (!rawHostHeader) {
+    throw new HttpError(400, "缺少 Host 请求头");
+  }
+  let hostNameOnly = rawHostHeader.toLowerCase();
+  if (hostNameOnly.startsWith("[")) {
+    const closeBracket = hostNameOnly.indexOf("]");
+    hostNameOnly = closeBracket !== -1 ? hostNameOnly.slice(1, closeBracket) : hostNameOnly;
+  } else {
+    hostNameOnly = hostNameOnly.split(":")[0] || "";
+  }
+  const localHostName = os.hostname().toLowerCase();
+  const allowedHosts = new Set<string>([
+    "127.0.0.1",
+    "localhost",
+    "::1",
+    localHostName,
+    `${localHostName}.local`,
+    ...getLanIpv4List().map((ip) => ip.toLowerCase()),
+  ]);
+  if (HOST && HOST !== "0.0.0.0" && HOST !== "::") {
+    allowedHosts.add(HOST.toLowerCase());
+  }
+  if (!allowedHosts.has(hostNameOnly)) {
+    throw new HttpError(403, `非法 Host 请求头已被安全策略拒绝 (${hostNameOnly})`);
+  }
+
+  let setAuthCookie = false;
+  if (!isFromLoopback) {
+    if (!LAN_MODE_ENABLED) {
+      throw new HttpError(
+        403,
+        "局域网远程访问默认已关闭，请在宿主机使用 --lan 或 VMIC_LAN=1 启动"
+      );
+    }
+    const queryToken = url.searchParams.get("token");
+    const headerToken =
+      req.headers.get("x-vmic-token") ||
+      (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim() ||
+      null;
+    const cookieToken = parseCookies(req.headers.get("cookie"))["vmic_token"] || null;
+
+    const queryMatched = timingSafeTokenMatch(queryToken, LAN_ACCESS_TOKEN);
+    const headerMatched = timingSafeTokenMatch(headerToken, LAN_ACCESS_TOKEN);
+    const cookieMatched = timingSafeTokenMatch(cookieToken, LAN_ACCESS_TOKEN);
+
+    if (!queryMatched && !headerMatched && !cookieMatched) {
+      throw new HttpError(
+        401,
+        "局域网遥控需携带授权访问令牌，请从宿主机「环境检测」弹窗或终端启动日志复制带 ?token= 的完整链接"
+      );
+    }
+    if (queryMatched && !cookieMatched) {
+      setAuthCookie = true;
+    }
+  }
+
+  if (req.method === "POST" && url.pathname.startsWith("/api/")) {
+    const secFetchSite = (req.headers.get("sec-fetch-site") || "").trim().toLowerCase();
+    if (secFetchSite === "cross-site") {
+      throw new HttpError(403, "跨站请求已被安全策略拦截 (Sec-Fetch-Site)");
+    }
+
+    const originHeader = (req.headers.get("origin") || "").trim();
+    if (originHeader) {
+      if (originHeader === "null") {
+        throw new HttpError(403, "匿名来源跨站请求已被拦截 (Origin: null)");
+      }
+      let originHost = "";
+      try {
+        originHost = new URL(originHeader).host.toLowerCase();
+      } catch {
+        throw new HttpError(403, "非法 Origin 请求头");
+      }
+      if (originHost !== rawHostHeader.toLowerCase()) {
+        throw new HttpError(403, `跨站请求来源已被拦截 (${originHeader})`);
+      }
+    } else {
+      const refererHeader = (req.headers.get("referer") || "").trim();
+      if (refererHeader) {
+        let refHost = "";
+        try {
+          refHost = new URL(refererHeader).host.toLowerCase();
+        } catch {
+          throw new HttpError(403, "非法 Referer 请求头");
+        }
+        if (refHost !== rawHostHeader.toLowerCase()) {
+          throw new HttpError(403, "跨站 Referer 请求已被拦截");
+        }
+      }
+    }
+
+    const contentType = (req.headers.get("content-type") || "").toLowerCase();
+    const hasCustomHeader = req.headers.get("x-vmic-request") === "1";
+    if (!hasCustomHeader && !contentType.includes("application/json")) {
+      throw new HttpError(
+        403,
+        "拒绝未携带 JSON Content-Type 或 X-VMic-Request 标识的跨站表单请求"
+      );
+    }
+  }
+
+  return { setAuthCookie };
+}
+
+function formatSrtTimestamp(sec: number): string {
+  const totalMs = Math.max(0, Math.round(sec * 1000));
+  const hours = Math.floor(totalMs / 3600000);
+  const mins = Math.floor((totalMs % 3600000) / 60000);
+  const secs = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(hours).padStart(2, "0")}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")},${String(ms).padStart(3, "0")}`;
+}
+
+function sanitizeRttmToken(raw: string, fallback: string): string {
+  const cleaned = (raw || "")
+    .trim()
+    .replace(/\s+/g, "_")
+    .replace(/[^\w\u4e00-\u9fa5\u3040-\u30ff\uac00-\ud7af.\-]/g, "_");
+  return cleaned || fallback;
 }
 
 // Single-instance reuse for standalone Windows GUI executable
@@ -4021,16 +4245,26 @@ const server = Bun.serve({
   hostname: HOST,
   port: PORT,
   idleTimeout: 0,
-  async fetch(req) {
+  async fetch(req, srv) {
     const url = new URL(req.url);
     const pathname = url.pathname;
+    const clientIp = srv.requestIP(req)?.address ?? null;
+    const isFromLoopback = isLoopbackAddress(clientIp);
 
     try {
+      const { setAuthCookie } = validateRequestSecurity(req, url, isFromLoopback);
+
       if (pathname === "/" || pathname === "/index.html") {
         const htmlFile = Bun.file(path.join(PUBLIC_DIR, "index.html.tmpl"));
-        return new Response(htmlFile, {
-          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
-        });
+        const headers: Record<string, string> = {
+          "Content-Type": "text/html; charset=utf-8",
+          "Cache-Control": "no-store",
+          "X-Frame-Options": "DENY",
+        };
+        if (setAuthCookie) {
+          headers["Set-Cookie"] = `vmic_token=${encodeURIComponent(LAN_ACCESS_TOKEN)}; Path=/; HttpOnly; SameSite=Strict`;
+        }
+        return new Response(htmlFile, { headers });
       }
 
       if (pathname === "/favicon.ico") {
@@ -4062,11 +4296,17 @@ const server = Bun.serve({
 
       if (pathname === "/api/doctor" && req.method === "GET") {
         const report = await runEnvironmentDoctor();
+        if (!isFromLoopback) {
+          report.host.lanUrls = [];
+        }
         broadcastState();
         return Response.json(report);
       }
 
       if (pathname === "/api/doctor/install-driver" && req.method === "POST") {
+        if (!isFromLoopback) {
+          throw new HttpError(403, "安全限制：仅允许在宿主机本机拉起声卡驱动安装器");
+        }
         const driverPath = resolveBundledDriverPath();
         if (!driverPath) {
           throw new HttpError(
@@ -4075,15 +4315,19 @@ const server = Bun.serve({
           );
         }
         if (IS_WIN) {
-          const escaped = driverPath.replace(/'/g, "''");
           Bun.spawn(
             [
               "powershell",
               "-NoProfile",
               "-Command",
-              `Start-Process -FilePath '${escaped}' -Verb RunAs`,
+              "Start-Process -FilePath $env:VMIC_DRIVER_PATH -Verb RunAs",
             ],
-            { stdout: "ignore", stderr: "ignore", windowsHide: true }
+            {
+              stdout: "ignore",
+              stderr: "ignore",
+              windowsHide: true,
+              env: { ...process.env, VMIC_DRIVER_PATH: driverPath },
+            }
           );
         } else if (IS_MAC) {
           Bun.spawn(["open", driverPath], { stdout: "ignore", stderr: "ignore" });
@@ -4097,6 +4341,9 @@ const server = Bun.serve({
       }
 
       if (pathname === "/api/app/quit" && req.method === "POST") {
+        if (!isFromLoopback) {
+          throw new HttpError(403, "安全限制：仅允许在宿主机本机退出客户端服务");
+        }
         addLog("info", "正在退出客户端服务…");
         setTimeout(() => {
           shutdown();
@@ -4148,13 +4395,11 @@ const server = Bun.serve({
             cleanupTempDir(currentTempTtsDir);
             currentTempTtsDir = tempToneDir;
             resetQueueState();
-            const prevPad = state.silencePad;
-            const prevMode = state.mode;
-            state.silencePad = false;
-            state.mode = "oneshot";
-            await startPipeline(toneItem, 0);
-            state.silencePad = prevPad;
-            state.mode = prevMode;
+            await startPipeline(toneItem, 0, {
+              forceOneshot: true,
+              forceNoSilencePad: true,
+              forceAcousticClean: true,
+            });
             return state;
           });
           return Response.json({
@@ -4427,6 +4672,7 @@ const server = Bun.serve({
           padSilence?: boolean;
           silencePad?: boolean;
           mode?: PlayMode;
+          acousticPreset?: AcousticPreset;
           saveToLibrary?: boolean;
           saveName?: string;
           openai?: {
@@ -4534,6 +4780,10 @@ const server = Bun.serve({
               state.silencePad = nextPad;
             }
             state.mode = body.mode === "loop" ? "loop" : "oneshot";
+            const nextAcoustic = normalizeAcousticPreset(body.acousticPreset);
+            if (nextAcoustic) {
+              state.acousticPreset = nextAcoustic;
+            }
             if (typeof body.deviceUid === "string" && body.deviceUid) {
               state.deviceUid = body.deviceUid;
             }
@@ -4609,20 +4859,33 @@ const server = Bun.serve({
             session.openaiCfg = { ...session.openaiCfg, ...body.openai };
           }
           if (body.voice && body.voice.trim()) {
-            session.primaryVoice = body.voice.trim();
+            if (session.engine === "macos") {
+              session.primaryVoice = await resolveSafeLocalVoiceName(body.voice);
+            } else {
+              session.primaryVoice = body.voice.trim();
+            }
+            session.savedFile = null;
           }
           if (body.speakerVoices) {
-            session.speakerVoices = { ...session.speakerVoices, ...body.speakerVoices };
+            let validVoicesSet: Set<string> | null = null;
+            if (session.engine === "macos") {
+              const vInfo = await listMacOsVoices();
+              validVoicesSet = new Set(vInfo.voices.map((v) => v.name));
+            }
+            const sanitizedOverrides: Record<string, SpeakerVoiceOverride> = {};
             for (const [spk, ov] of Object.entries(body.speakerVoices)) {
-              if (ov?.voice) {
-                session.speakerAssignCache.set(spk, { voice: ov.voice, ratePct: ov.ratePct });
+              const rawV = ov?.voice?.trim();
+              if (rawV && (!validVoicesSet || validVoicesSet.has(rawV))) {
+                sanitizedOverrides[spk] = { voice: rawV, ratePct: ov?.ratePct };
+                session.speakerAssignCache.set(spk, { voice: rawV, ratePct: ov?.ratePct });
               } else {
                 session.speakerAssignCache.delete(spk);
               }
             }
+            session.speakerVoices = { ...session.speakerVoices, ...sanitizedOverrides };
+            session.savedFile = null;
           }
 
-          // When playing, segments <= committedIndex are already in CoreAudio buffer; when paused/idle, even pausedSegIdx can be updated!
           const minEditableIdx =
             state.status === "playing"
               ? session.committedIndex + 1
@@ -4630,12 +4893,13 @@ const server = Bun.serve({
               ? session.pausedSegIdx
               : 0;
 
-          const replaceStart = Math.max(
-            minEditableIdx,
-            typeof body.replaceFromIndex === "number" && Number.isFinite(body.replaceFromIndex)
-              ? Math.floor(body.replaceFromIndex)
-              : minEditableIdx
-          );
+          const hasExplicitReqFrom =
+            typeof body.replaceFromIndex === "number" && Number.isFinite(body.replaceFromIndex);
+          const reqFrom = hasExplicitReqFrom
+            ? Math.max(0, Math.floor(body.replaceFromIndex!))
+            : minEditableIdx;
+          const replaceStart = Math.max(minEditableIdx, reqFrom);
+          const staleShift = hasExplicitReqFrom ? Math.max(0, replaceStart - reqFrom) : 0;
 
           let parsedTail: Array<{
             speaker: string;
@@ -4644,6 +4908,11 @@ const server = Bun.serve({
             explicitVoice?: string;
             explicitRatePct?: number;
           }> = [];
+
+          const isContentEdited =
+            Array.isArray(body.tailSegments) ||
+            typeof body.tailText === "string" ||
+            typeof body.fullText === "string";
 
           if (Array.isArray(body.tailSegments)) {
             parsedTail = body.tailSegments
@@ -4654,18 +4923,31 @@ const server = Bun.serve({
                 explicitRatePct: s.ratePct,
               }))
               .filter((s) => s.content.length > 0);
+            if (staleShift > 0) {
+              parsedTail = parsedTail.slice(staleShift);
+            }
           } else if (typeof body.tailText === "string") {
             parsedTail = parseFlexibleLinesForLive(body.tailText, session.multiSpeaker, true);
+            if (staleShift > 0) {
+              parsedTail = parsedTail.slice(staleShift);
+            }
           } else if (typeof body.fullText === "string") {
             const allParsed = parseFlexibleLinesForLive(body.fullText, session.multiSpeaker, true);
             parsedTail = allParsed.slice(replaceStart);
           } else {
-            // Voice-only hot update for existing unplayed tail segments
             parsedTail = session.segments.slice(replaceStart).map((s) => ({
               speaker: s.speaker,
               inlineVoice: s.inlineVoice,
               content: s.text,
             }));
+          }
+
+          if (replaceStart === 0 && parsedTail.length === 0) {
+            throw new HttpError(400, "至少需要保留 1 句可朗读的台词（如需清空请先点击停止）");
+          }
+
+          if (isContentEdited) {
+            session.savedFile = null;
           }
 
           const newTailChunks = await assignVoicesAndBuildChunks(
@@ -4728,6 +5010,240 @@ const server = Bun.serve({
         return Response.json(result);
       }
 
+      if (pathname === "/api/tts/export" && req.method === "POST") {
+        const body = (await req.json().catch(() => ({}))) as {
+          format?: "srt" | "json" | "rttm";
+          text?: string;
+          multiSpeaker?: boolean;
+          speed?: number;
+          silencePad?: boolean;
+          includeSpeakerInSrt?: boolean;
+          forceFromText?: boolean;
+        };
+
+        const fmt = body.format === "rttm" ? "rttm" : body.format === "json" ? "json" : "srt";
+        const safeSpeed = Math.max(
+          0.25,
+          Math.min(
+            4.0,
+            typeof body.speed === "number" && Number.isFinite(body.speed) ? body.speed : state.speed
+          )
+        );
+        const usePad = typeof body.silencePad === "boolean" ? body.silencePad : state.silencePad;
+        const leadOffsetSec = usePad ? LEAD_TAIL_SILENCE_SEC : 0;
+        const includeSpeakerInSrt = body.includeSpeakerInSrt !== false;
+
+        interface GroundTruthSeg {
+          index: number;
+          speaker: string;
+          voice: string;
+          lang: string;
+          text: string;
+          wallStartSec: number;
+          wallEndSec: number;
+          wallDurationSec: number;
+          sourceStartSec: number;
+          sourceEndSec: number;
+          isExact: boolean;
+        }
+
+        let gtSegments: GroundTruthSeg[] = [];
+        let isAllExact = false;
+        let recordingId = "vmic_groundtruth";
+        let engineUsed: "macos" | "openai" | "draft" = "draft";
+
+        const live =
+          !body.forceFromText && activeLiveTts && !activeLiveTts.disposed ? activeLiveTts : null;
+        if (live && live.segments.length > 0) {
+          recomputeLiveTimeline(live);
+          recordingId = sanitizeRttmToken(live.id, "vmic_live_tts");
+          engineUsed = live.engine;
+          isAllExact = live.segments.every((s) => s.isExactDuration);
+          gtSegments = live.segments.map((s, idx) => {
+            const hasMeasuredWall =
+              typeof s.actualWallStartSec === "number" &&
+              typeof s.actualWallEndSec === "number" &&
+              Math.abs(safeSpeed - state.speed) < 0.001;
+            const wStart = hasMeasuredWall
+              ? s.actualWallStartSec!
+              : Number((leadOffsetSec + s.startSec / safeSpeed).toFixed(3));
+            const wEnd = hasMeasuredWall
+              ? s.actualWallEndSec!
+              : Number((leadOffsetSec + s.endSec / safeSpeed).toFixed(3));
+            return {
+              index: idx,
+              speaker: s.speaker,
+              voice: s.voice,
+              lang: detectDominantLangKey(s.text, s.speaker),
+              text: s.text,
+              wallStartSec: wStart,
+              wallEndSec: Math.max(wStart + 0.05, wEnd),
+              wallDurationSec: Number(Math.max(0.05, wEnd - wStart).toFixed(3)),
+              sourceStartSec: s.startSec,
+              sourceEndSec: s.endSec,
+              isExact: s.isExactDuration,
+            };
+          });
+        } else if (
+          !body.forceFromText &&
+          state.ttsTimeline &&
+          state.ttsTimeline.segments.length > 0
+        ) {
+          const tl = state.ttsTimeline;
+          const baseStem = state.currentFile?.name
+            ? path.basename(state.currentFile.name, path.extname(state.currentFile.name))
+            : tl.sessionId || "vmic_saved_tts";
+          recordingId = sanitizeRttmToken(baseStem, "vmic_saved_tts");
+          engineUsed = tl.engine;
+          isAllExact = true;
+          gtSegments = tl.segments.map((s, idx) => {
+            const wStart = Number((leadOffsetSec + s.startSec / safeSpeed).toFixed(3));
+            const wEnd = Number((leadOffsetSec + s.endSec / safeSpeed).toFixed(3));
+            return {
+              index: idx,
+              speaker: s.speaker,
+              voice: s.voice,
+              lang: detectDominantLangKey(s.text, s.speaker),
+              text: s.text,
+              wallStartSec: wStart,
+              wallEndSec: Math.max(wStart + 0.05, wEnd),
+              wallDurationSec: Number(Math.max(0.05, wEnd - wStart).toFixed(3)),
+              sourceStartSec: s.startSec,
+              sourceEndSec: s.endSec,
+              isExact: true,
+            };
+          });
+        } else {
+          const draftText = (body.text ?? "").trim();
+          if (!draftText) {
+            throw new HttpError(400, "暂无可导出的 TTS 时间轴，请先输入文本或推流一段语音");
+          }
+          const parsed = parseFlexibleLinesForLive(draftText, body.multiSpeaker !== false, false);
+          if (parsed.length === 0) {
+            throw new HttpError(400, "未解析出可导出的有效台词段落");
+          }
+          const pauseSec = parsed.some((p) => Boolean(p.speaker)) ? 0.34 : 0.2;
+          let srcCursor = 0;
+          gtSegments = parsed.map((p, idx) => {
+            const estDur = Math.max(
+              0.55,
+              Number((estimateSpokenWeight(p.content) * 0.21).toFixed(3))
+            );
+            const srcStart = Number(srcCursor.toFixed(3));
+            const srcEnd = Number((srcCursor + estDur).toFixed(3));
+            srcCursor += estDur + (idx < parsed.length - 1 ? pauseSec : 0);
+            const wStart = Number((leadOffsetSec + srcStart / safeSpeed).toFixed(3));
+            const wEnd = Number((leadOffsetSec + srcEnd / safeSpeed).toFixed(3));
+            return {
+              index: idx,
+              speaker: p.speaker,
+              voice: p.inlineVoice || "",
+              lang: detectDominantLangKey(p.content, p.speaker),
+              text: p.content,
+              wallStartSec: wStart,
+              wallEndSec: Math.max(wStart + 0.05, wEnd),
+              wallDurationSec: Number(Math.max(0.05, wEnd - wStart).toFixed(3)),
+              sourceStartSec: srcStart,
+              sourceEndSec: srcEnd,
+              isExact: false,
+            };
+          });
+        }
+
+        const totalWallDurationSec =
+          gtSegments.length > 0
+            ? Number(
+                (
+                  gtSegments[gtSegments.length - 1].wallEndSec +
+                  (usePad ? LEAD_TAIL_SILENCE_SEC : 0)
+                ).toFixed(3)
+              )
+            : 0;
+
+        const now = new Date();
+        const stamp = [
+          now.getFullYear(),
+          String(now.getMonth() + 1).padStart(2, "0"),
+          String(now.getDate()).padStart(2, "0"),
+          "_",
+          String(now.getHours()).padStart(2, "0"),
+          String(now.getMinutes()).padStart(2, "0"),
+          String(now.getSeconds()).padStart(2, "0"),
+        ].join("");
+
+        let content = "";
+        let ext = ".srt";
+        let mimeType = "text/plain; charset=utf-8";
+
+        if (fmt === "srt") {
+          ext = ".srt";
+          content =
+            gtSegments
+              .map((seg, i) => {
+                const prefix = includeSpeakerInSrt && seg.speaker ? `[${seg.speaker}] ` : "";
+                return `${i + 1}\n${formatSrtTimestamp(seg.wallStartSec)} --> ${formatSrtTimestamp(seg.wallEndSec)}\n${prefix}${seg.text}`;
+              })
+              .join("\n\n") + "\n";
+        } else if (fmt === "rttm") {
+          ext = ".rttm";
+          content =
+            gtSegments
+              .map((seg) => {
+                const spkId = sanitizeRttmToken(seg.speaker || "speaker_0", "speaker_0");
+                return `SPEAKER ${recordingId} 1 ${seg.wallStartSec.toFixed(3)} ${seg.wallDurationSec.toFixed(3)} <NA> <NA> ${spkId} <NA> <NA>`;
+              })
+              .join("\n") + "\n";
+        } else {
+          ext = ".groundtruth.json";
+          mimeType = "application/json; charset=utf-8";
+          const speakers = Array.from(new Set(gtSegments.map((s) => s.speaker).filter(Boolean)));
+          content = JSON.stringify(
+            {
+              schema: "virtual-mic-ground-truth/v1",
+              exportedAt: now.toISOString(),
+              recordingId,
+              engine: engineUsed,
+              speed: safeSpeed,
+              silencePad: usePad,
+              leadSilenceSec: leadOffsetSec,
+              acousticPreset: state.acousticPreset,
+              isExactDuration: isAllExact,
+              totalWallDurationSec,
+              speakersCount: speakers.length || 1,
+              speakers,
+              fullReferenceText: gtSegments.map((s) => s.text).join("\n"),
+              fullDialogueText: gtSegments
+                .map((s) => (s.speaker ? `${s.speaker}：${s.text}` : s.text))
+                .join("\n"),
+              segments: gtSegments,
+            },
+            null,
+            2
+          );
+        }
+
+        const fileName = `GroundTruth_${stamp}${ext}`;
+        if (url.searchParams.get("raw") === "1") {
+          return new Response(content, {
+            headers: {
+              "Content-Type": mimeType,
+              "Content-Disposition": `attachment; filename="${fileName}"`,
+            },
+          });
+        }
+
+        return Response.json({
+          ok: true,
+          format: fmt,
+          fileName,
+          mimeType,
+          isExactDuration: isAllExact,
+          segmentsCount: gtSegments.length,
+          totalWallDurationSec,
+          content,
+        });
+      }
+
       if (pathname === "/api/devices" && req.method === "GET") {
         const info = await refreshDevices();
         broadcastState();
@@ -4735,10 +5251,13 @@ const server = Bun.serve({
       }
 
       if (pathname === "/api/files" && req.method === "GET") {
-        const dirParam = url.searchParams.get("dir") || state.directory;
+        const rawDirParam = url.searchParams.get("dir");
+        const resolved = rawDirParam ? path.resolve(rawDirParam) : path.resolve(state.directory);
+        if (!isFromLoopback && resolved !== path.resolve(state.directory)) {
+          throw new HttpError(403, "安全限制：局域网遥控端仅允许浏览宿主机当前已选定的音频目录");
+        }
         const refreshParam = url.searchParams.get("refresh") || "";
         const mode: "incremental" | "full" = refreshParam === "full" ? "full" : "incremental";
-        const resolved = path.resolve(dirParam);
         const { files, tree, scanStats } = await scanDirectory(resolved, mode);
         state.directory = resolved;
         state.directoryScanned = true;
@@ -4752,6 +5271,9 @@ const server = Bun.serve({
       }
 
       if (pathname === "/api/directory" && req.method === "POST") {
+        if (!isFromLoopback) {
+          throw new HttpError(403, "安全限制：仅允许在宿主机本机切换音频素材目录");
+        }
         const body = (await req.json()) as { directory?: string };
         const dirParam = (body.directory ?? "").trim();
         if (!dirParam) {
@@ -4777,6 +5299,9 @@ const server = Bun.serve({
       }
 
       if (pathname === "/api/directory/pick" && req.method === "POST") {
+        if (!isFromLoopback) {
+          throw new HttpError(403, "安全限制：仅允许在宿主机本机唤起系统文件夹选择窗口");
+        }
         const body = (await req.json().catch(() => ({}))) as { startDir?: string };
         const picked = await pickDirectoryDialogNative(body.startDir);
         if (!picked) {
@@ -4804,6 +5329,21 @@ const server = Bun.serve({
       if (pathname === "/api/waveform" && req.method === "GET") {
         const relParam = url.searchParams.get("relPath");
         const pathParam = url.searchParams.get("path");
+        if (
+          !relParam &&
+          pathParam &&
+          activeLiveTts &&
+          !activeLiveTts.disposed &&
+          path.resolve(pathParam) === path.resolve(activeLiveTts.virtualFilePath)
+        ) {
+          const syntheticPeaks = Array.from({ length: 96 }, (_, i) =>
+            Number((0.22 + 0.52 * Math.abs(Math.sin(i * 0.43 + 0.7))).toFixed(3))
+          );
+          return Response.json({
+            path: activeLiveTts.virtualFilePath,
+            peaks: syntheticPeaks,
+          });
+        }
         const resolvedPath = resolveAudioPath({
           relPath: relParam,
           filePath: pathParam,
@@ -4871,6 +5411,7 @@ const server = Bun.serve({
           volumePct?: number;
           mode?: PlayMode;
           silencePad?: boolean;
+          acousticPreset?: AcousticPreset;
           deviceUid?: string;
           monitorEnabled?: boolean;
           monitorUid?: string;
@@ -4886,6 +5427,8 @@ const server = Bun.serve({
           if (typeof body.volumePct === "number") state.volumePct = Math.max(0, Math.min(200, body.volumePct));
           if (body.mode === "oneshot" || body.mode === "loop") state.mode = body.mode;
           if (typeof body.silencePad === "boolean") state.silencePad = body.silencePad;
+          const nextAcoustic = normalizeAcousticPreset(body.acousticPreset);
+          if (nextAcoustic) state.acousticPreset = nextAcoustic;
           if (typeof body.deviceUid === "string" && body.deviceUid) state.deviceUid = body.deviceUid;
           if (typeof body.monitorEnabled === "boolean") state.monitorEnabled = body.monitorEnabled;
           if (typeof body.monitorUid === "string") state.monitorUid = body.monitorUid;
@@ -5061,12 +5604,59 @@ const server = Bun.serve({
           volumePct?: number;
           mode?: PlayMode;
           silencePad?: boolean;
+          acousticPreset?: AcousticPreset;
           deviceUid?: string;
           monitorEnabled?: boolean;
           monitorUid?: string;
           fromStart?: boolean;
           singleOnly?: boolean;
         };
+
+        const isTargetingActiveLiveTts =
+          Boolean(activeLiveTts && !activeLiveTts.disposed) &&
+          !body.relPath &&
+          (!body.filePath ||
+            path.resolve(body.filePath) === path.resolve(activeLiveTts!.virtualFilePath));
+
+        if (isTargetingActiveLiveTts) {
+          const result = await withOpLock(async () => {
+            const session = activeLiveTts;
+            if (!session || session.disposed || session.segments.length === 0) {
+              throw new HttpError(400, "当前没有活跃的 TTS 分片会话");
+            }
+            if (typeof body.speed === "number") state.speed = Math.max(0.25, Math.min(4.0, body.speed));
+            if (typeof body.volumePct === "number") state.volumePct = Math.max(0, Math.min(200, body.volumePct));
+            if (body.mode === "oneshot" || body.mode === "loop") state.mode = body.mode;
+            if (typeof body.silencePad === "boolean") state.silencePad = body.silencePad;
+            const nextAcoustic = normalizeAcousticPreset(body.acousticPreset);
+            if (nextAcoustic) state.acousticPreset = nextAcoustic;
+            if (typeof body.deviceUid === "string" && body.deviceUid) state.deviceUid = body.deviceUid;
+            if (typeof body.monitorEnabled === "boolean") state.monitorEnabled = body.monitorEnabled;
+            if (typeof body.monitorUid === "string") state.monitorUid = body.monitorUid;
+
+            if (typeof body.seekSec === "number" && Number.isFinite(body.seekSec) && !body.fromStart) {
+              const clamped = Math.max(0, Math.min(state.durationSec, body.seekSec));
+              let targetIdx = 0;
+              let localOffset = 0;
+              for (let i = 0; i < session.segments.length; i++) {
+                const s = session.segments[i];
+                if (clamped >= s.startSec) {
+                  targetIdx = i;
+                  localOffset = Math.max(0, Math.min(s.durationSec - 0.05, clamped - s.startSec));
+                } else {
+                  break;
+                }
+              }
+              await startLiveTtsStream(session, targetIdx, localOffset);
+            } else if (!body.fromStart && state.status === "paused") {
+              await startLiveTtsStream(session, session.pausedSegIdx, session.pausedSegOffsetSec);
+            } else {
+              await startLiveTtsStream(session, 0, 0);
+            }
+            return state;
+          });
+          return Response.json(result);
+        }
 
         const resolvedTargetPath = resolveAudioPath({
           relPath: body.relPath,
@@ -5079,6 +5669,8 @@ const server = Bun.serve({
           if (typeof body.volumePct === "number") state.volumePct = Math.max(0, Math.min(200, body.volumePct));
           if (body.mode === "oneshot" || body.mode === "loop") state.mode = body.mode;
           if (typeof body.silencePad === "boolean") state.silencePad = body.silencePad;
+          const nextAcoustic = normalizeAcousticPreset(body.acousticPreset);
+          if (nextAcoustic) state.acousticPreset = nextAcoustic;
           if (typeof body.deviceUid === "string" && body.deviceUid) state.deviceUid = body.deviceUid;
           if (typeof body.monitorEnabled === "boolean") state.monitorEnabled = body.monitorEnabled;
           if (typeof body.monitorUid === "string") state.monitorUid = body.monitorUid;
@@ -5157,6 +5749,9 @@ const server = Bun.serve({
       if (pathname === "/api/resume" && req.method === "POST") {
         const result = await withOpLock(async () => {
           if (activeLiveTts && !activeLiveTts.disposed) {
+            if (activeLiveTts.segments.length === 0) {
+              throw new HttpError(400, "当前 TTS 会话没有可朗读的台词，请重新输入文本推流");
+            }
             if (state.status === "completed") {
               await startLiveTtsStream(activeLiveTts, 0, 0);
             } else {
@@ -5176,7 +5771,7 @@ const server = Bun.serve({
             return state;
           }
           if (!state.currentFile) {
-            throw new Error("当前没有选中的音频文件");
+            throw new HttpError(400, "当前没有选中的音频文件");
           }
           const resumePos = state.status === "completed" ? 0 : state.positionSec;
           await startPipeline(state.currentFile, resumePos);
@@ -5277,8 +5872,14 @@ const server = Bun.serve({
             targetFile =
               cached ?? (await probeAudioFile(resolvedTargetPath, fs.statSync(resolvedTargetPath)));
           }
-          if (!targetFile) {
+          if (
+            !targetFile ||
+            (activeLiveTts && targetFile.path === activeLiveTts.virtualFilePath)
+          ) {
             throw new HttpError(400, "当前没有选中的音频文件");
+          }
+          if (activeLiveTts) {
+            disposeLiveTtsSession();
           }
           if (state.queue.length > 0 && state.queue[state.queueIndex]?.path !== targetFile.path) {
             const foundIdx = state.queue.findIndex((f) => f.path === targetFile!.path);
@@ -5293,6 +5894,7 @@ const server = Bun.serve({
             await startPipeline(targetFile, clamped);
           } else {
             state.currentFile = targetFile;
+            state.ttsTimeline = ttsTimelineCache.get(path.resolve(targetFile.path)) ?? null;
             state.positionSec = clamped;
             if (state.status === "completed") {
               state.status = "paused";
@@ -5311,6 +5913,7 @@ const server = Bun.serve({
           volumePct?: number;
           mode?: PlayMode;
           silencePad?: boolean;
+          acousticPreset?: AcousticPreset;
           deviceUid?: string;
           monitorEnabled?: boolean;
           monitorUid?: string;
@@ -5337,11 +5940,17 @@ const server = Bun.serve({
           if (body.mode === "oneshot" || body.mode === "loop") {
             if (body.mode !== state.mode) {
               state.mode = body.mode;
-              needsRestart = true;
             }
           }
           if (typeof body.silencePad === "boolean" && body.silencePad !== state.silencePad) {
             state.silencePad = body.silencePad;
+            if (!activeLiveTts) {
+              needsRestart = true;
+            }
+          }
+          const nextAcoustic = normalizeAcousticPreset(body.acousticPreset);
+          if (nextAcoustic && nextAcoustic !== state.acousticPreset) {
+            state.acousticPreset = nextAcoustic;
             needsRestart = true;
           }
           if (typeof body.deviceUid === "string" && body.deviceUid && body.deviceUid !== state.deviceUid) {
@@ -5407,7 +6016,16 @@ process.on("uncaughtException", (err) => {
   broadcastState();
 });
 
-console.log(`Virtual Mic Feeder Panel listening at http://127.0.0.1:${server.port}`);
+console.log(
+  `Virtual Mic Feeder Panel listening at http://${HOST}:${server.port} (local: http://127.0.0.1:${server.port})`
+);
+if (LAN_MODE_ENABLED) {
+  for (const ip of getLanIpv4List()) {
+    console.log(
+      `[virtual-mic-panel] LAN Token URL: http://${ip}:${server.port}/?token=${encodeURIComponent(LAN_ACCESS_TOKEN)}`
+    );
+  }
+}
 
 if (IS_WIN && IS_COMPILED_BINARY && !process.argv.includes("--headless")) {
   openDesktopClientWindow(`http://127.0.0.1:${server.port}`);

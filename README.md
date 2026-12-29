@@ -8,8 +8,8 @@
 
 ## 访问地址
 
-- 本机 Web 面板：<http://127.0.0.1:19876>（默认暗黑主题，右上角支持一键切换暗黑/明亮以及「环境检测」）
-- 局域网遥控地址：`http://<宿主机局域网IP>:19876`（详见下方「局域网共享机制说明」）
+- 本机 Web 面板：<http://127.0.0.1:19876>（默认仅绑定本机回环 `127.0.0.1`，暗黑主题，右上角支持切换暗黑/明亮以及「环境检测」）
+- 局域网授权遥控地址：`http://<宿主机局域网IP>:19876/?token=<随机访问令牌>`（需显式加 `--lan` / `-Lan` 启动，详见下方「局域网安全遥控机制说明」）
 
 ## 目录结构
 
@@ -129,18 +129,18 @@
 
 ---
 
-## 局域网共享机制说明
+## 局域网安全遥控机制说明
 
-服务默认绑定 `0.0.0.0:19876`（可通过 `HOST=127.0.0.1` 限制仅本机访问）：
+为防止同一局域网未授权扫盘或网页跨站请求（CSRF / DNS Rebinding），服务默认**仅绑定本机 `127.0.0.1:19876`**：
 
-1. **局域网其他电脑能否访问？** 可以直接通过 `http://<宿主机IP>:19876` 打开完整界面，页面顶部会自动弹出「局域网遥控模式」提示条。
-2. **资源与音频流归属哪台电脑？** **100% 属于运行 `server.ts` 的宿主机本地**：
+1. **如何开启局域网遥控？**
+   - macOS 执行 `./start.sh --lan`（或环境变量 `VMIC_LAN=1`），Windows 执行 `powershell -ExecutionPolicy Bypass -File .\start.ps1 -Lan`；
+   - 启动后服务会生成随机高熵访问令牌（也可通过 `VMIC_TOKEN=<自定义令牌>` 固定），并在终端及本机「环境检测」弹窗展示带 `?token=...` 的专属授权链接；远端浏览器首次打开该链接会自动种下 `HttpOnly; SameSite=Strict` 会话 Cookie。
+2. **权限隔离边界**：
+   - 即使携带合法局域网令牌，远端设备也**仅允许播控与查看当前已选目录**；所有宿主机系统级端点（切换外部目录 `POST /api/directory`、唤起系统选目录弹窗 `POST /api/directory/pick`、拉起驱动安装器 `POST /api/doctor/install-driver`、退出服务 `POST /api/app/quit`）均严格限制仅宿主机本机回环可调用。
+3. **资源与音频流归属哪台电脑？** **100% 属于运行服务的宿主机本地**：
    - 左侧看到的音频目录、顶部列出的声卡、系统离线 TTS 音色均为宿主机资源；
-   - 点击播放/推流时，PCM 音频流推入的是**宿主机的虚拟声卡**，不会进入访问者电脑的麦克风（浏览器安全沙箱禁止网页越权向客户端操作系统注入虚拟麦克风硬件流）；
-   - 多台设备同时打开同一地址时共享同一个全局播放队列与状态。
-3. **适用场景**：
-   - 用手机 / iPad / 另一台笔记本远程控制测试专机向虚拟麦喂入测试语料；
-   - 若团队多位成员要在**各自电脑**上测本地客户端录音转写，只需各自在本机运行一份 `virtual-mic-panel`（macOS `./start.sh --open` / Windows 双击 `start.bat`），并通过右上角「环境检测 → 发送 1.2s 测试音」一键验收链路。
+   - 点击播放/推流时，PCM 音频流推入的是**宿主机的虚拟声卡**，不会进入访问者电脑的麦克风；多台设备同时打开同一地址时共享同一套全局播放队列与状态。
 
 ---
 
@@ -153,19 +153,26 @@
 - **批量选中与顺序推流**：支持多选（序号角标、`Shift` 连选、文件夹勾选、「全选当前」）、右侧队列拖拽排序、任意切歌、`顺序播完` 与 `列表循环`。
 - **TTS 分片即合即推 + 播放中实时热更新 + 卡拉 OK 高亮**：首句合成即播、后台滑动窗口预合成；播放中可双击未锁定句子在线改词/插句/删句或热切换角色音色。
 - **10+ 角色多语种配音 & AI 脚本生成**：支持多行主题输入、最低字数自动续写兜底、系统离线语音（macOS `say` / Windows `System.Speech`）及 OpenAI 兼容 AI TTS（如硅基流动 `CosyVoice2`、本地 `Edge-TTS`）。
+- **实时声学环境劣化模拟（ASR / VAD 恶劣工况压测）**：内置 `纯净原声`、`空调底噪`、`空旷混响`、`电话窄带 (300Hz–3400Hz)`、`嘈杂远场` 5 档实时 FFmpeg 声学滤镜，对本地音频推流与 TTS 分片实时推流均生效，支持播放途中无损热切换。
+- **一键导出标准答案真值（`SRT` / `JSON` / `RTTM`）**：根据声卡实际推流帧时间轴（自动计入当前倍速缩放与首尾 1s 静音偏移）一键导出 SubRip `.srt` 字幕、NIST `.rttm` 说话人分离真值与 `.groundtruth.json` 完整评测集，方便下游直接计算 WER / CER / DER。
 - **暗黑 / 明亮双主题**：默认暗黑模式（`vmic_theme_v1`），顶部导航支持实时无损切换。
 
 ### 后端接口速查
 
-- **状态与事件流**：`GET /api/status`、`GET /api/events`（SSE 实时状态与帧级播放进度广播）、`POST /api/config`、`POST /api/app/quit`（独立客户端退出后台）
+- **状态与事件流**：`GET /api/status`、`GET /api/events`（SSE 实时状态与帧级播放进度广播）、`POST /api/config`（倍速/音量/循环/静音保护/声学环境热切换）、`POST /api/app/quit`（独立客户端退出后台）
 - **环境检测与驱动安装**：`GET /api/doctor`、`POST /api/doctor/tone`（1.2s 双音回环测试）、`POST /api/doctor/install-driver`（拉起客户端内置声卡驱动安装向导）
 - **目录扫描与素材库**：`GET /api/files?dir=...&refresh=incremental|full`、`POST /api/directory`（切换并立刻扫描）、`POST /api/directory/pick`（唤起 macOS Finder / Windows Explorer 原生选目录窗并立刻扫描）、`GET /api/waveform`
 - **音频播控与顺序队列**：`GET /api/devices`、`POST /api/play`、`POST /api/pause`、`POST /api/resume`、`POST /api/seek`、`POST /api/stop`、`POST /api/queue/play`、`POST /api/queue/update`、`POST /api/queue/jump`、`POST /api/queue/clear`
-- **TTS 分片推流与 AI 生成**：`GET /api/tts/voices`、`POST /api/tts/speak`、`POST /api/tts/live-update`、`POST /api/tts/jump`、`POST /api/tts/test-openai`、`POST /api/ai/models`、`POST /api/ai/generate`
+- **TTS 分片推流、真值导出与 AI 生成**：`GET /api/tts/voices`、`POST /api/tts/speak`、`POST /api/tts/live-update`、`POST /api/tts/jump`、`POST /api/tts/export`（`srt` / `json` / `rttm` 标准答案导出）、`POST /api/tts/test-openai`、`POST /api/ai/models`、`POST /api/ai/generate`
 
 ---
 
 ## 演进与关键变更记录
+
+- **安全基线加固、状态机全链路修复、实时声学劣化与真值导出**：
+  - **局域网与本机 Web 安全防护**：默认监听改为 `127.0.0.1`（显式 `--lan` / `VMIC_LAN=1` 开启随机 Token 鉴权并隔离宿主机目录/系统级接口），全量 `POST /api/*` 校验 `Host`、`Origin` / `Sec-Fetch-Site` 与 `X-VMic-Request` / `application/json` 阻断跨站请求（CSRF / DNS Rebinding）；Windows PowerShell 交互全面改为环境变量传参 + 已装音色白名单校验，彻底消除弯引号命令注入风险；`stop.sh` / `stop.ps1` 增加进程指纹核验防误杀。
+  - **播控与分片状态机修复**：修复循环模式下触发 1.2s 测试音无限循环、尾帧 1s 静音期追加台词漏播、首句云端合成阻塞暂停锁、`audio-out` 异常退出后卡在推流态、TTS 虚拟路径重播 403、暂停 TTS 后拖动普通文件点继续串台、热更新过期序号导致重复句、时间戳（如 `10:30`）误判说话人、长英文单句不切分及上游 `401` 被兜底吞为 `404` 等问题。
+  - **ASR 压测增强**：新增 5 档实时声学环境劣化滤镜（`纯净原声` / `空调底噪` / `空旷混响` / `电话窄带` / `嘈杂远场`）及与实际推流时间轴对齐的 `SRT` / `JSON` / `RTTM` 标准答案一键导出。
 
 - **双平台零外部依赖独立桌面客户端（`build-client.sh` + `desktop/macos-app.swift`）**：
   - 支持在 macOS 上一键构建 `Virtual Mic.app`（原生 `WKWebView` 桌面壳 + 单文件 `vmic-server`）与交叉编译 Windows 无黑框 GUI 客户端 `VirtualMic.exe`（`--target=bun-windows-x64 --windows-hide-console`，全部子进程启用 `windowsHide` 零黑框闪烁，单实例自动聚焦复用）；

@@ -19,6 +19,7 @@ for arg in "$@"; do
       ;;
     --lan)
       SHOW_LAN=1
+      export VMIC_LAN=1
       ;;
   esac
 done
@@ -48,10 +49,12 @@ if ! command -v ffmpeg >/dev/null 2>&1; then
 fi
 
 print_lan_urls() {
-  local ip
-  ip="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
-  if [[ -n "$ip" ]]; then
-    echo "[virtual-mic-panel] LAN Remote URL: http://$ip:$PORT (注: 远端浏览器仅作遥控器，音频仍推入本机虚拟声卡)"
+  local lan_urls
+  lan_urls="$(curl -sSf "$URL/api/doctor" 2>/dev/null | grep -oE 'http://[0-9.]+:[0-9]+/\?token=[A-Za-z0-9_-]+' || true)"
+  if [[ -n "$lan_urls" ]]; then
+    while IFS= read -r lurl; do
+      [[ -n "$lurl" ]] && echo "[virtual-mic-panel] LAN Remote URL (带鉴权令牌): $lurl"
+    done <<< "$lan_urls"
   fi
 }
 

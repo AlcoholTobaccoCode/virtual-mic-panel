@@ -10,6 +10,9 @@ $ErrorActionPreference = "Stop"
 $Dir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Port = if ($env:PORT) { $env:PORT } else { "19876" }
 $env:PORT = $Port
+if ($Lan) {
+    $env:VMIC_LAN = "1"
+}
 
 $LocalBinDir = Join-Path $Dir "bin"
 $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
@@ -95,13 +98,12 @@ if (-not $FfmpegApp) {
 }
 
 function Show-LanHint {
+    if (-not $Lan -and $env:VMIC_LAN -ne "1") { return }
     try {
-        $Ips = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" } |
-            Select-Object -ExpandProperty IPAddress -Unique
-        if ($Ips) {
-            foreach ($ip in $Ips) {
-                Write-Host "[virtual-mic-panel] 局域网遥控地址: http://${ip}:$Port (注: 推流仍输出到本机虚拟声卡)" -ForegroundColor DarkCyan
+        $Doc = Invoke-RestMethod -Uri "$Url/api/doctor" -TimeoutSec 2 -ErrorAction SilentlyContinue
+        if ($Doc -and $Doc.host -and $Doc.host.lanUrls) {
+            foreach ($lurl in $Doc.host.lanUrls) {
+                Write-Host "[virtual-mic-panel] 局域网授权遥控地址: $lurl (注: 推流仍输出到本机虚拟声卡)" -ForegroundColor DarkCyan
             }
         }
     } catch {}
